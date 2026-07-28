@@ -1,12 +1,22 @@
-# ORC preview
+# preview
 
-`orc-preview` reproduces an ORC repository's deploy topology locally. It reads
+A multiplatform site previewer, following the orchestrator [CommanderTurtle/orc](https://github.com/CommanderTurtle/orc) and reproducing the deploy topology locally. It reads
 `.github/config/deploy-*.fs`, creates one rendered working mirror per
 `SourceFolder`, launches each framework's own development server, and keeps the
 mirrors synchronized while source files are saved.
 
 It is separate from both ORC and the small one-tree `orc-reactor`. The ORC
 checkout remains read-only.
+
+Clone your repo, then natively preview 7 site frameworks, preserving realtime edits to the fsharp source-code. Runs on reactor topology. Just clone and build with cargo.
+
+```powershell
+git clone https://github.com/CommanderTurtle/preview
+cd preview
+cargo build --release
+```
+
+## [CommanderTurtle/orc](https://github.com/CommanderTurtle/orc)
 
 ## Build
 
@@ -21,10 +31,6 @@ Required on `PATH`:
 
 Netdocs is installed into the shared preview state automatically. It does not
 alter the user's global .NET or `PATH` configuration.
-
-```powershell
-cargo build --release
-```
 
 ## Run every discovered site
 
