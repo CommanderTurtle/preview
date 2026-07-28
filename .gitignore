@@ -1,0 +1,7 @@
+/target/
+/build/
+/dist/
+/out/
+*.exe
+*.pdb
+*.orc-preview-*.tmp
