@@ -12,7 +12,7 @@ use renderer::{
     scan_tree, state_key, update_manifest_from_source,
 };
 use servers::{ServerProcess, ServerSpec, prepare_launch_script, validate_livereload_ports};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,9 +35,31 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     output: PathBuf,
 
+    /// Persistent framework/theme cache; defaults to the session state directory.
+    #[arg(long, value_name = "DIR")]
+    cache: Option<PathBuf>,
+
     /// Site ports in sorted SourceFolder order (comma-separated).
-    #[arg(long, value_delimiter = ',', num_args = 1.., value_name = "PORT,...")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        num_args = 1..,
+        value_name = "PORT,...",
+        conflicts_with = "sites",
+        required_unless_present = "sites"
+    )]
     ports: Vec<u16>,
+
+    /// Explicit SourceFolder=PORT selections (comma-separated).
+    #[arg(
+        long,
+        value_delimiter = ',',
+        num_args = 1..,
+        value_name = "SOURCE=PORT,...",
+        conflicts_with = "ports",
+        required_unless_present = "ports"
+    )]
+    sites: Vec<String>,
 
     /// Quiet period after the final filesystem event in an editor save batch.
     #[arg(long, default_value_t = 200, value_name = "MILLISECONDS")]
@@ -94,13 +116,22 @@ fn main() -> Result<()> {
         bail!("the preview output must be separate from and cannot contain the ORC checkout");
     }
 
-    let deployments = discover(&repo_root)?;
-    validate_ports(&args.ports, deployments.len())?;
+    let deployments = select_deployments(discover(&repo_root)?, &args.ports, &args.sites)?;
     let github_owner = github_repository_owner(&repo_root);
 
     let state_root = output_root.join(".orc-preview");
     fs::create_dir_all(&state_root)
         .with_context(|| format!("failed to create {}", state_root.display()))?;
+    let cache_root = if let Some(cache) = &args.cache {
+        fs::create_dir_all(cache)
+            .with_context(|| format!("failed to create cache directory {}", cache.display()))?;
+        canonical_directory(cache, "cache directory")?
+    } else {
+        state_root.clone()
+    };
+    if cache_root == repo_root || cache_root.starts_with(&repo_root) {
+        bail!("the preview cache must be separate from and cannot modify the ORC checkout");
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_handler = Arc::clone(&stop);
@@ -117,14 +148,11 @@ fn main() -> Result<()> {
     println!("ORC multi-site preview");
     println!("  repo:   {}", repo_root.display());
     println!("  output: {}", output_root.display());
+    println!("  cache:  {}", cache_root.display());
     println!("  sites:  {}", deployments.len());
     println!();
 
-    for (index, (deployment, port)) in deployments
-        .into_iter()
-        .zip(args.ports.iter().copied())
-        .enumerate()
-    {
+    for (index, (deployment, port)) in deployments.into_iter().enumerate() {
         let source_root =
             canonical_directory(&repo_root.join(&deployment.source_folder), "site source")?;
         let site_output = output_root.join(&deployment.source_folder);
@@ -155,7 +183,7 @@ fn main() -> Result<()> {
         }
         let managed_paths = managed_output_paths(&source_root)?;
         let theme = if framework == Framework::GitHubPages {
-            ThemeLayer::prepare(&site_output, &state_root, &key, &managed_paths)?
+            ThemeLayer::prepare(&site_output, &state_root, &cache_root, &key, &managed_paths)?
         } else {
             None
         };
@@ -175,7 +203,7 @@ fn main() -> Result<()> {
             github_owner: github_owner.clone(),
             theme_config_mode: theme.as_ref().map(ThemeLayer::config_mode),
         };
-        let launch_script = prepare_launch_script(&spec, &state_root)?;
+        let launch_script = prepare_launch_script(&spec, &state_root, &cache_root)?;
         runtimes.push(SiteRuntime {
             deployment,
             source_root,
@@ -434,6 +462,64 @@ fn watch(
     Ok(())
 }
 
+fn select_deployments(
+    deployments: Vec<Deployment>,
+    ports: &[u16],
+    sites: &[String],
+) -> Result<Vec<(Deployment, u16)>> {
+    if sites.is_empty() {
+        validate_ports(ports, deployments.len())?;
+        return Ok(deployments.into_iter().zip(ports.iter().copied()).collect());
+    }
+
+    let mut requested = HashMap::new();
+    let mut requested_ports = HashSet::new();
+    for assignment in sites {
+        let Some((source, port)) = assignment.rsplit_once('=') else {
+            bail!("invalid --sites value '{assignment}'; expected SourceFolder=PORT");
+        };
+        let source = source.trim().trim_matches('/');
+        if source.is_empty() {
+            bail!("invalid --sites value '{assignment}'; SourceFolder is empty");
+        }
+        let port: u16 = port
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid port in --sites value '{assignment}'"))?;
+        if port == 0 {
+            bail!("site port 0 is not supported: {assignment}");
+        }
+        let key = source.to_ascii_lowercase();
+        if requested.insert(key, port).is_some() {
+            bail!("--sites contains SourceFolder '{source}' more than once");
+        }
+        if !requested_ports.insert(port) {
+            bail!("--sites contains port {port} more than once");
+        }
+    }
+
+    let mut selected = Vec::new();
+    for deployment in deployments {
+        let key = deployment.source_folder.to_ascii_lowercase();
+        if let Some(port) = requested.remove(&key) {
+            selected.push((deployment, port));
+        }
+    }
+
+    if !requested.is_empty() {
+        let mut missing: Vec<_> = requested.into_keys().collect();
+        missing.sort();
+        bail!(
+            "--sites selected SourceFolder(s) without deploy-*.fs definitions: {}",
+            missing.join(", ")
+        );
+    }
+    if selected.is_empty() {
+        bail!("--sites did not select any ORC deployments");
+    }
+    Ok(selected)
+}
+
 fn validate_ports(ports: &[u16], site_count: usize) -> Result<()> {
     if ports.len() != site_count {
         bail!(
@@ -462,7 +548,7 @@ fn canonical_directory(path: &Path, label: &str) -> Result<PathBuf> {
 
 fn print_site_table(runtimes: &[SiteRuntime]) {
     println!();
-    println!("Preview topology (ports follow sorted SourceFolder order)");
+    println!("Preview topology");
     for runtime in runtimes {
         println!(
             "  {:<10} {:<22} http://127.0.0.1:{:<5} -> {}/{}:{}",

@@ -101,7 +101,11 @@ impl ServerProcess {
     }
 }
 
-pub fn prepare_launch_script(spec: &ServerSpec, state_root: &Path) -> Result<PathBuf> {
+pub fn prepare_launch_script(
+    spec: &ServerSpec,
+    state_root: &Path,
+    cache_root: &Path,
+) -> Result<PathBuf> {
     let state_key = crate::renderer::state_key(&spec.deployment.source_folder);
     let launch_root = state_root.join("launch");
     let config_root = state_root.join("config");
@@ -171,7 +175,8 @@ pub fn prepare_launch_script(spec: &ServerSpec, state_root: &Path) -> Result<Pat
 
     let script = build_script(
         spec,
-        state_root,
+        cache_root,
+        &state_key,
         &preview_config,
         &github_pages_gemfile,
         &github_pages_compat,
@@ -185,7 +190,8 @@ pub fn prepare_launch_script(spec: &ServerSpec, state_root: &Path) -> Result<Pat
 
 fn build_script(
     spec: &ServerSpec,
-    state_root: &Path,
+    cache_root: &Path,
+    state_key: &str,
     preview_config: &Path,
     github_pages_gemfile: &Path,
     github_pages_compat: &Path,
@@ -199,8 +205,12 @@ fn build_script(
     ));
     let site_root = ps_quote_path(&spec.site_root);
     let preview_config = external_path(preview_config);
-    let bundle_path = ps_quote_path(&state_root.join("bundle"));
-    let bundle_lock = ps_quote_path(&state_root.join("bundle-install.lock"));
+    let jekyll_bundle_path =
+        ps_quote_path(&cache_root.join("bundle").join("jekyll").join(state_key));
+    let jekyll_bundle_lock =
+        ps_quote_path(&cache_root.join(format!("jekyll-{state_key}-install.lock")));
+    let github_pages_bundle_path = ps_quote_path(&cache_root.join("bundle").join("github-pages"));
+    let github_pages_bundle_lock = ps_quote_path(&cache_root.join("github-pages-install.lock"));
 
     let mut lines = vec![
         "$ErrorActionPreference = 'Stop'".to_owned(),
@@ -221,8 +231,8 @@ fn build_script(
 
     match spec.framework {
         Framework::Netdocs => {
-            let tool_root = ps_quote_path(&state_root.join("netdocs"));
-            let tool_lock = ps_quote_path(&state_root.join("netdocs-install.lock"));
+            let tool_root = ps_quote_path(&cache_root.join("netdocs"));
+            let tool_lock = ps_quote_path(&cache_root.join("netdocs-install.lock"));
             lines.extend([
                 format!("    $toolRoot = '{tool_root}'"),
                 format!("    $toolLockPath = '{tool_lock}'"),
@@ -282,25 +292,28 @@ fn build_script(
             ]);
         }
         Framework::Zensical => {
+            let venv_root =
+                ps_quote_path(&cache_root.join("zensical").join(state_key).join(".venv"));
             lines.extend([
                 "    Get-Command uv -ErrorAction Stop | Out-Null".to_owned(),
-                "    $venvPython = if ($env:OS -eq 'Windows_NT') { '.venv\\Scripts\\python.exe' } else { '.venv/bin/python' }".to_owned(),
+                format!("    $venvRoot = '{venv_root}'"),
+                "    $venvPython = if ($env:OS -eq 'Windows_NT') { Join-Path $venvRoot 'Scripts\\python.exe' } else { Join-Path $venvRoot 'bin/python' }".to_owned(),
                 "    if (-not (Test-Path -LiteralPath $venvPython -PathType Leaf)) {".to_owned(),
-                "        uv venv --python 3.12.10 --seed --managed-python".to_owned(),
+                "        uv venv $venvRoot --python 3.12.10 --seed --managed-python".to_owned(),
                 "        if ($LASTEXITCODE -ne 0) {".to_owned(),
                 "            Write-Host 'Repairing the uv-managed Python 3.12.10 runtime...' -ForegroundColor Yellow".to_owned(),
                 "            uv python install 3.12.10 --reinstall".to_owned(),
                 "            if ($LASTEXITCODE -ne 0) { throw 'uv could not repair Python 3.12.10.' }".to_owned(),
-                "            uv venv --python 3.12.10 --seed --managed-python".to_owned(),
+                "            uv venv $venvRoot --python 3.12.10 --seed --managed-python".to_owned(),
                 "            if ($LASTEXITCODE -ne 0) { throw 'uv venv failed after repairing Python 3.12.10.' }".to_owned(),
                 "        }".to_owned(),
-                "        $activate = if ($env:OS -eq 'Windows_NT') { '.venv\\Scripts\\Activate.ps1' } else { '.venv/bin/activate.ps1' }".to_owned(),
+                "        $activate = if ($env:OS -eq 'Windows_NT') { Join-Path $venvRoot 'Scripts\\Activate.ps1' } else { Join-Path $venvRoot 'bin/activate.ps1' }".to_owned(),
                 "        . $activate".to_owned(),
                 "        uv pip install zensical tomli-w".to_owned(),
                 "        if ($LASTEXITCODE -ne 0) { throw 'Zensical dependency installation failed.' }".to_owned(),
                 "    }".to_owned(),
                 "    else {".to_owned(),
-                "        $activate = if ($env:OS -eq 'Windows_NT') { '.venv\\Scripts\\Activate.ps1' } else { '.venv/bin/activate.ps1' }".to_owned(),
+                "        $activate = if ($env:OS -eq 'Windows_NT') { Join-Path $venvRoot 'Scripts\\Activate.ps1' } else { Join-Path $venvRoot 'bin/activate.ps1' }".to_owned(),
                 "        . $activate".to_owned(),
                 "    }".to_owned(),
                 format!(
@@ -314,7 +327,8 @@ fn build_script(
             let config_argument = combined_jekyll_config(source_config, &preview_config);
             lines.extend([
                 "    Get-Command bundle -ErrorAction Stop | Out-Null".to_owned(),
-                format!("    $bundleLockPath = '{bundle_lock}'"),
+                format!("    $env:BUNDLE_PATH = '{jekyll_bundle_path}'"),
+                format!("    $bundleLockPath = '{jekyll_bundle_lock}'"),
                 "    $bundleLock = $null".to_owned(),
                 "    while ($null -eq $bundleLock) {".to_owned(),
                 "        try {".to_owned(),
@@ -340,9 +354,13 @@ fn build_script(
             ]);
         }
         Framework::Vite => {
+            let bun_cache = ps_quote_path(&cache_root.join("bun"));
             lines.extend([
                 "    Get-Command bun -ErrorAction Stop | Out-Null".to_owned(),
-                "    bun install".to_owned(),
+                format!("    $bunCache = '{bun_cache}'"),
+                "    New-Item -ItemType Directory -Force -Path $bunCache | Out-Null"
+                    .to_owned(),
+                "    bun install --cache-dir $bunCache".to_owned(),
                 "    if ($LASTEXITCODE -ne 0) { throw 'bun install failed.' }".to_owned(),
                 format!(
                     "    bun run dev -- --host 0.0.0.0 --port {} --strictPort",
@@ -363,9 +381,9 @@ fn build_script(
             lines.extend([
                 "    Get-Command bundle -ErrorAction Stop | Out-Null".to_owned(),
                 format!("    $env:BUNDLE_GEMFILE = '{gemfile}'"),
-                format!("    $env:BUNDLE_PATH = '{bundle_path}'"),
+                format!("    $env:BUNDLE_PATH = '{github_pages_bundle_path}'"),
                 format!("    $env:PAGES_REPO_NWO = '{repository}'"),
-                format!("    $bundleLockPath = '{bundle_lock}'"),
+                format!("    $bundleLockPath = '{github_pages_bundle_lock}'"),
                 "    $bundleLock = $null".to_owned(),
                 "    while ($null -eq $bundleLock) {".to_owned(),
                 "        try {".to_owned(),

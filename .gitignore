@@ -5,3 +5,5 @@
 *.exe
 *.pdb
 *.orc-preview-*.tmp
+.env
+/.orc-preview-cache/

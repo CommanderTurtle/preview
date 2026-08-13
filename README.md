@@ -8,7 +8,7 @@ mirrors synchronized while source files are saved.
 It is separate from both ORC and the small one-tree `orc-reactor`. The ORC
 checkout remains read-only.
 
-Clone your repo, then natively preview 7 site frameworks, preserving realtime edits to the fsharp source-code. Runs on reactor topology. Just clone and build with cargo.
+Clone your repo, then natively preview 7 site frameworks, preserving realtime edits to the F# source code. Preview runs on reactor topology.
 
 ```powershell
 git clone https://github.com/CommanderTurtle/preview
@@ -17,6 +17,63 @@ cargo build --release
 ```
 
 ## [CommanderTurtle/orc](https://github.com/CommanderTurtle/orc)
+
+## Zero-configuration Windows launcher
+
+Place the `preview` and `orc` checkouts beside one another using the default
+layout, then run:
+
+```powershell
+.\orc-server.ps1
+```
+
+The launcher reads the Git-ignored `.env` when present and otherwise uses the
+complete `.env.example` baseline directly.
+The checked-in defaults resolve the adjacent `../orc/orc` checkout and start the
+canonical seven targets. It builds Preview when needed, creates a unique
+rendered environment beneath the Windows temporary directory, and launches the
+existing multi-server coordinator. Reusable themes and framework downloads live
+inside that disposable environment by default. Ctrl+C stops every framework
+process tree, then removes the rendered sites, generated launch files, package
+downloads, virtual environments, theme checkouts, and the session directory
+itself. Nothing is created in the ORC checkout: it remains an unbuilt, pristine
+source clone without `dist`, `node_modules`, `.venv`, or framework output.
+
+To preserve reusable framework downloads without preserving rendered sites,
+set an explicit cache in `.env`:
+
+```dotenv
+ORC_CACHE=.orc-preview-cache
+```
+
+That opt-in, Git-ignored directory retains the Zensical environment, Netdocs
+binary, Ruby bundles, Bun package cache, and theme checkouts. Session output is
+still deleted on shutdown. Leave `ORC_CACHE=` blank for the fully disposable
+fresh-install lifecycle.
+
+Site selection is explicit and independent of deploy-file sort order:
+
+```dotenv
+ORC_SITE_APP=app:4000
+ORC_SITE_BLOG=blog:4111
+ORC_SITE_DOCS=docs:4222
+ORC_SITE_LAB=lab:4333
+ORC_SITE_NET=net:4666
+ORC_SITE_PAGES=pages:4444
+ORC_SITE_VITE=vite:4555
+```
+
+To activate an eighth site, add one line to `.env`. The value names the ORC
+`SourceFolder` and its port; the setting name is a human-readable label:
+
+```dotenv
+ORC_SITE_PRETTIART=vite2:4777
+```
+
+The matching source folder and `.github/config/deploy-*.fs` definition must
+exist in the configured ORC checkout. No Preview code or positional port list
+needs to change. Use `.\orc-server.ps1 -RenderOnly` to validate rendering and
+cleanup without starting framework servers.
 
 ## Build
 
@@ -43,6 +100,16 @@ be numerically sorted, so an existing six-site layout can retain its URLs:
     --repo C:\src\orc `
     --output C:\preview\orc `
     --ports 4000,4111,4222,4333,4666,4444,4555
+```
+
+For explicit target selection, use named source-folder assignments. Unlike the
+legacy positional form, unselected deploy definitions are ignored:
+
+```powershell
+.\target\release\orc-preview.exe `
+    --repo C:\src\orc `
+    --output C:\preview\orc `
+    --sites app=4000,blog=4111,docs=4222,lab=4333,net=4666,pages=4444,vite=4555
 ```
 
 The output contains:

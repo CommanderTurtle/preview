@@ -38,6 +38,7 @@ impl ThemeLayer {
     pub fn prepare(
         rendered_root: &Path,
         state_root: &Path,
+        cache_root: &Path,
         state_key: &str,
         managed_paths: &HashSet<PathBuf>,
     ) -> Result<Option<Self>> {
@@ -50,7 +51,7 @@ impl ThemeLayer {
             return Ok(None);
         };
 
-        let checkout_root = checkout_path(state_root, &selection.source);
+        let checkout_root = checkout_path(cache_root, &selection.source);
         refresh_checkout(&selection.source, &checkout_root)?;
         let commit = git_output(&checkout_root, &["rev-parse", "--short=12", "HEAD"])?;
         let layer = Self {
