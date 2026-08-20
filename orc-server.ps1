@@ -111,7 +111,7 @@ try {
     }
 
     $arguments = [Collections.Generic.List[string]]::new()
-    $arguments.Add('--repo')
+    $arguments.Add('--orc-dir')
     $arguments.Add($repo)
     $arguments.Add('--output')
     $arguments.Add($session)

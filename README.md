@@ -3,7 +3,8 @@
 A multiplatform site previewer, following the orchestrator [CommanderTurtle/orc](https://github.com/CommanderTurtle/orc) and reproducing the deploy topology locally. It reads
 `.github/config/deploy-*.fs`, creates one rendered working mirror per
 `SourceFolder`, launches each framework's own development server, and keeps the
-mirrors synchronized while source files are saved.
+mirrors synchronized while source files are saved. It can also point one
+standalone source directory at any canonical ORC `GenerateConfig.fsx` runtime.
 
 It is separate from both ORC and the small one-tree `orc-reactor`. The ORC
 checkout remains read-only.
@@ -15,6 +16,41 @@ git clone https://github.com/CommanderTurtle/preview
 cd preview
 cargo build --release
 ```
+
+## Direct preview
+
+Preview runs the canonical renderer from the ORC checkout; there is no copied
+or embedded `GenerateConfig.fsx` runtime in this repository. The common cases
+are intentionally positional:
+
+```powershell
+# One selected ORC site.
+.\target\release\orc-preview.exe --orc-dir=C:\src\orc app 2000
+
+# Several selected ORC sites, paired left-to-right with their ports.
+.\target\release\orc-preview.exe --orc-dir=C:\src\orc app,docs,lab 2000,2001,2002
+
+# An unrelated source folder, rendered by an explicitly pointed ORC runtime.
+.\target\release\orc-preview.exe `
+    --single-dir=C:\src\other-site `
+    --runtime-dir=C:\src\orc\GenerateConfig.fsx `
+    --sharedstrings=true
+```
+
+`--single-dir` defaults to port `4000`; use `--ports 4173` to choose another.
+In topology mode, omitting the positional selection previews every discovered
+deployment on consecutive ports beginning at `4000`.
+
+By default, rendered mirrors, launch files, downloaded frameworks, virtual
+environments, and theme checkouts live in one unique temporary session and are
+removed on normal exit or Ctrl+C. Add bare `--cache` to preserve reusable
+framework downloads in `.cache`, or `--cache C:\preview-cache` to choose the
+location. Add `--output C:\preview\orc` only when the rendered mirrors
+themselves should survive.
+
+Shared strings normally follow each deploy record's `UseSharedStrings` value.
+`--sharedstrings=true|false` overrides it. For an external or unusually placed
+catalog, select one site and pass `--shared-file=C:\path\sharedstrings.fs`.
 
 ## [CommanderTurtle/orc](https://github.com/CommanderTurtle/orc)
 
@@ -97,7 +133,7 @@ be numerically sorted, so an existing six-site layout can retain its URLs:
 
 ```powershell
 .\target\release\orc-preview.exe `
-    --repo C:\src\orc `
+    --orc-dir C:\src\orc `
     --output C:\preview\orc `
     --ports 4000,4111,4222,4333,4666,4444,4555
 ```
@@ -107,7 +143,7 @@ legacy positional form, unselected deploy definitions are ignored:
 
 ```powershell
 .\target\release\orc-preview.exe `
-    --repo C:\src\orc `
+    --orc-dir C:\src\orc `
     --output C:\preview\orc `
     --sites app=4000,blog=4111,docs=4222,lab=4333,net=4666,pages=4444,vite=4555
 ```

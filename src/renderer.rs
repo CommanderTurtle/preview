@@ -11,8 +11,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const RENDERER_SOURCE: &str = include_str!("../renderer/GenerateConfig.fsx");
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileState {
     len: u64,
@@ -42,15 +40,13 @@ pub struct RenderEngine {
 }
 
 impl RenderEngine {
-    pub fn create(dotnet: String, repo_root: PathBuf) -> Result<Self> {
-        let renderer_path =
-            std::env::temp_dir().join(format!("orc-preview-renderer-{}.fsx", std::process::id()));
-        fs::write(&renderer_path, RENDERER_SOURCE).with_context(|| {
-            format!(
-                "failed to stage bundled renderer at {}",
+    pub fn create(dotnet: String, repo_root: PathBuf, renderer_path: PathBuf) -> Result<Self> {
+        if !renderer_path.is_file() {
+            bail!(
+                "ORC rendering runtime not found: {}",
                 renderer_path.display()
-            )
-        })?;
+            );
+        }
         Ok(Self {
             dotnet,
             repo_root,
@@ -63,7 +59,7 @@ impl RenderEngine {
         source_root: &Path,
         output_root: &Path,
         changes: &[Change],
-        use_shared_strings: bool,
+        shared_file: Option<&Path>,
         sequence: u64,
         stop: &AtomicBool,
     ) -> Result<()> {
@@ -73,13 +69,7 @@ impl RenderEngine {
         ));
         write_change_file(&change_file, changes)?;
 
-        let result = self.run_renderer(
-            source_root,
-            output_root,
-            &change_file,
-            use_shared_strings,
-            stop,
-        );
+        let result = self.run_renderer(source_root, output_root, &change_file, shared_file, stop);
         let _ = fs::remove_file(&change_file);
         result
     }
@@ -89,7 +79,7 @@ impl RenderEngine {
         source_root: &Path,
         output_root: &Path,
         change_file: &Path,
-        use_shared_strings: bool,
+        shared_file: Option<&Path>,
         stop: &AtomicBool,
     ) -> Result<()> {
         let mut command = Command::new(&self.dotnet);
@@ -104,8 +94,8 @@ impl RenderEngine {
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        if use_shared_strings {
-            command.env("SHARED_FSHARP_OPENS", "SharedStrings");
+        if let Some(path) = shared_file {
+            command.arg(format!("--shared-file={}", path.display()));
         }
 
         let mut child = command
@@ -116,12 +106,6 @@ impl RenderEngine {
             bail!("ORC renderer exited with {status}");
         }
         Ok(())
-    }
-}
-
-impl Drop for RenderEngine {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.renderer_path);
     }
 }
 
@@ -158,13 +142,14 @@ pub fn diff_snapshots(previous: &Snapshot, current: &Snapshot) -> Vec<Change> {
     changes
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn refresh_site(
     engine: &RenderEngine,
     source_root: &Path,
     site_output: &Path,
     state_root: &Path,
     state_key: &str,
-    use_shared_strings: bool,
+    shared_file: Option<&Path>,
     sequence: u64,
     stop: &AtomicBool,
 ) -> Result<()> {
@@ -188,7 +173,7 @@ pub fn refresh_site(
                 kind: ChangeKind::RebuildAll,
                 path: source_root.to_path_buf(),
             }],
-            use_shared_strings,
+            shared_file,
             sequence,
             stop,
         )?;

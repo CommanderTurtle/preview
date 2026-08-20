@@ -4,7 +4,7 @@ mod servers;
 mod themes;
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
+use clap::{Parser, builder::BoolishValueParser};
 use deploy::{Deployment, Framework, detect_framework, discover, github_repository_owner};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use renderer::{
@@ -24,19 +24,42 @@ use themes::ThemeLayer;
 #[command(
     name = "orc-preview",
     version,
-    about = "Render and serve every ORC deploy target as a local live preview"
+    about = "Render and serve ORC deploy targets or one standalone F# site"
 )]
 struct Args {
-    /// ORC checkout containing .github/config/deploy-*.fs and shared components.
-    #[arg(long, value_name = "DIR")]
-    repo: PathBuf,
+    /// ORC checkout containing GenerateConfig.fsx and deploy definitions.
+    #[arg(long = "orc-dir", alias = "repo", value_name = "DIR")]
+    orc_dir: Option<PathBuf>,
 
-    /// Parent directory for rendered per-site working mirrors.
-    #[arg(long, value_name = "DIR")]
-    output: PathBuf,
+    /// One standalone source tree instead of an ORC deploy topology.
+    #[arg(long, value_name = "DIR", conflicts_with = "orc_dir")]
+    single_dir: Option<PathBuf>,
 
-    /// Persistent framework/theme cache; defaults to the session state directory.
+    /// Canonical GenerateConfig.fsx file. Defaults to <orc-dir>/GenerateConfig.fsx.
+    #[arg(long, value_name = "FILE")]
+    runtime_dir: Option<PathBuf>,
+
+    /// Enable or disable shared strings (`--sharedstrings` and `--sharedstrings=true` both work).
+    #[arg(
+        long,
+        alias = "shared-strings",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        value_parser = BoolishValueParser::new(),
+        value_name = "BOOL"
+    )]
+    sharedstrings: Option<bool>,
+
+    /// Explicit sharedstrings.fs catalog. Relative paths resolve from each selected source.
+    #[arg(long, alias = "sharedstringspointer", value_name = "FILE")]
+    shared_file: Option<PathBuf>,
+
+    /// Parent directory for rendered mirrors; omitted means a disposable temp session.
     #[arg(long, value_name = "DIR")]
+    output: Option<PathBuf>,
+
+    /// Preserve framework/theme downloads; bare --cache uses .cache.
+    #[arg(long, num_args = 0..=1, default_missing_value = ".cache", value_name = "DIR")]
     cache: Option<PathBuf>,
 
     /// Site ports in sorted SourceFolder order (comma-separated).
@@ -45,8 +68,7 @@ struct Args {
         value_delimiter = ',',
         num_args = 1..,
         value_name = "PORT,...",
-        conflicts_with = "sites",
-        required_unless_present = "sites"
+        conflicts_with = "sites"
     )]
     ports: Vec<u16>,
 
@@ -56,8 +78,7 @@ struct Args {
         value_delimiter = ',',
         num_args = 1..,
         value_name = "SOURCE=PORT,...",
-        conflicts_with = "ports",
-        required_unless_present = "ports"
+        conflicts_with = "ports"
     )]
     sites: Vec<String>,
 
@@ -69,13 +90,28 @@ struct Args {
     #[arg(long)]
     render_only: bool,
 
-    /// .NET executable used by the bundled ORC renderer.
+    /// .NET executable used by the pointed canonical ORC renderer.
     #[arg(long, default_value = "dotnet", value_name = "EXE")]
     dotnet: String,
 
     /// PowerShell executable used for each visible framework server.
     #[arg(long, default_value = "pwsh", value_name = "EXE")]
     powershell: String,
+
+    /// Comma-separated ORC SourceFolder selection, e.g. app,docs,lab.
+    #[arg(value_name = "SITE,...")]
+    site_selection: Option<String>,
+
+    /// Comma-separated ports paired with SITE,..., e.g. 4000,4001,4002.
+    #[arg(value_name = "PORT,...", requires = "site_selection")]
+    port_selection: Option<String>,
+}
+
+struct SitePlan {
+    deployment: Deployment,
+    source_root: PathBuf,
+    port: u16,
+    shared_file: Option<PathBuf>,
 }
 
 struct SiteRuntime {
@@ -89,35 +125,125 @@ struct SiteRuntime {
     snapshot: Snapshot,
     launch_script: PathBuf,
     theme: Option<ThemeLayer>,
+    shared_file: Option<PathBuf>,
+}
+
+struct PreviewOutput {
+    path: PathBuf,
+    ephemeral: bool,
+}
+
+impl PreviewOutput {
+    fn create(configured: Option<&Path>) -> Result<Self> {
+        let (path, ephemeral) = match configured {
+            Some(path) => (path.to_path_buf(), false),
+            None => {
+                let nonce = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                (
+                    std::env::temp_dir()
+                        .join(format!("orc-preview-{}-{nonce}", std::process::id())),
+                    true,
+                )
+            }
+        };
+        fs::create_dir_all(&path)
+            .with_context(|| format!("failed to create preview output {}", path.display()))?;
+        Ok(Self {
+            path: canonical_directory(&path, "preview output")?,
+            ephemeral,
+        })
+    }
+}
+
+impl Drop for PreviewOutput {
+    fn drop(&mut self) {
+        if self.ephemeral && self.path.is_dir() {
+            if let Err(error) = fs::remove_dir_all(&self.path) {
+                eprintln!(
+                    "warning: could not remove disposable preview session {}: {error}",
+                    self.path.display()
+                );
+            } else {
+                println!(
+                    "Removed disposable preview session: {}",
+                    self.path.display()
+                );
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let repo_root = canonical_directory(&args.repo, "ORC repository")?;
-    let shared_component = repo_root.join("src").join("shared").join("Components.fs");
-    if !shared_component.is_file() {
+    let orc_root = args
+        .orc_dir
+        .as_deref()
+        .map(|path| canonical_directory(path, "ORC repository"))
+        .transpose()?;
+    let single_root = args
+        .single_dir
+        .as_deref()
+        .map(|path| canonical_directory(path, "single source directory"))
+        .transpose()?;
+
+    if orc_root.is_none() && single_root.is_none() {
+        bail!("provide either --orc-dir <checkout> or --single-dir <source>");
+    }
+
+    let renderer_path = resolve_runtime(orc_root.as_deref(), args.runtime_dir.as_deref())?;
+    let runtime_root = if let Some(root) = &orc_root {
+        root.clone()
+    } else {
+        renderer_path
+            .parent()
+            .context("the rendering runtime has no parent directory")?
+            .to_path_buf()
+    };
+
+    let shared_component_path = runtime_root
+        .join("src")
+        .join("shared")
+        .join("Components.fs");
+    let shared_component = shared_component_path
+        .is_file()
+        .then_some(shared_component_path);
+    if orc_root.is_some() && shared_component.is_none() {
         bail!(
-            "ORC shared component not found; is --repo an ORC checkout? {}",
-            shared_component.display()
+            "ORC shared component not found; is --orc-dir a complete checkout? {}",
+            runtime_root
+                .join("src")
+                .join("shared")
+                .join("Components.fs")
+                .display()
         );
     }
 
-    fs::create_dir_all(&args.output).with_context(|| {
-        format!(
-            "failed to create output directory {}",
-            args.output.display()
-        )
-    })?;
-    let output_root = canonical_directory(&args.output, "output directory")?;
-    if output_root == repo_root
-        || output_root.starts_with(&repo_root)
-        || repo_root.starts_with(&output_root)
-    {
-        bail!("the preview output must be separate from and cannot contain the ORC checkout");
-    }
+    let config_root = orc_root
+        .as_ref()
+        .map(|root| root.join(".github").join("config"));
+    let plans = build_site_plans(&args, orc_root.as_deref(), single_root.as_deref())?;
+    let github_owner = github_repository_owner(&runtime_root)
+        .or_else(|| single_root.as_ref().map(|_| "local-preview".to_owned()));
 
-    let deployments = select_deployments(discover(&repo_root)?, &args.ports, &args.sites)?;
-    let github_owner = github_repository_owner(&repo_root);
+    let preview_output = PreviewOutput::create(args.output.as_deref())?;
+    let output_root = preview_output.path.clone();
+    for plan in &plans {
+        validate_separate_tree(
+            &output_root,
+            &plan.source_root,
+            "preview output",
+            "source tree",
+        )?;
+    }
+    validate_separate_tree(
+        &output_root,
+        &runtime_root,
+        "preview output",
+        "runtime checkout",
+    )?;
 
     let state_root = output_root.join(".orc-preview");
     fs::create_dir_all(&state_root)
@@ -129,8 +255,19 @@ fn main() -> Result<()> {
     } else {
         state_root.clone()
     };
-    if cache_root == repo_root || cache_root.starts_with(&repo_root) {
-        bail!("the preview cache must be separate from and cannot modify the ORC checkout");
+    validate_separate_tree(
+        &cache_root,
+        &runtime_root,
+        "preview cache",
+        "runtime checkout",
+    )?;
+    for plan in &plans {
+        validate_separate_tree(
+            &cache_root,
+            &plan.source_root,
+            "preview cache",
+            "source tree",
+        )?;
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -140,21 +277,37 @@ fn main() -> Result<()> {
     })
     .context("failed to install Ctrl+C handler")?;
 
-    let engine = RenderEngine::create(args.dotnet.clone(), repo_root.clone())?;
+    let engine = RenderEngine::create(
+        args.dotnet.clone(),
+        runtime_root.clone(),
+        renderer_path.clone(),
+    )?;
     let mut sequence = 0_u64;
     let empty_touched = HashSet::new();
     let mut runtimes = Vec::new();
 
-    println!("ORC multi-site preview");
-    println!("  repo:   {}", repo_root.display());
+    println!("ORC preview");
+    println!(
+        "  mode:   {}",
+        if orc_root.is_some() {
+            "topology"
+        } else {
+            "single source"
+        }
+    );
+    println!("  runtime: {}", renderer_path.display());
     println!("  output: {}", output_root.display());
     println!("  cache:  {}", cache_root.display());
-    println!("  sites:  {}", deployments.len());
+    println!("  sites:  {}", plans.len());
     println!();
 
-    for (index, (deployment, port)) in deployments.into_iter().enumerate() {
-        let source_root =
-            canonical_directory(&repo_root.join(&deployment.source_folder), "site source")?;
+    for (index, plan) in plans.into_iter().enumerate() {
+        let SitePlan {
+            deployment,
+            source_root,
+            port,
+            shared_file,
+        } = plan;
         let site_output = output_root.join(&deployment.source_folder);
         let key = state_key(&deployment.source_folder);
 
@@ -170,7 +323,7 @@ fn main() -> Result<()> {
             &site_output,
             &state_root,
             &key,
-            deployment.use_shared_strings,
+            shared_file.as_deref(),
             sequence,
             &stop,
         )?;
@@ -215,6 +368,7 @@ fn main() -> Result<()> {
             snapshot,
             launch_script,
             theme,
+            shared_file,
         });
     }
 
@@ -257,9 +411,9 @@ fn main() -> Result<()> {
 
     let preview_result = watch(
         &args,
-        &repo_root,
         &state_root,
-        &shared_component,
+        config_root.as_deref(),
+        shared_component.as_deref(),
         &engine,
         &mut runtimes,
         &stop,
@@ -276,9 +430,9 @@ fn main() -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn watch(
     args: &Args,
-    repo_root: &Path,
     state_root: &Path,
-    shared_component: &Path,
+    config_root: Option<&Path>,
+    shared_component: Option<&Path>,
     engine: &RenderEngine,
     runtimes: &mut [SiteRuntime],
     stop: &AtomicBool,
@@ -296,21 +450,42 @@ fn watch(
             .with_context(|| format!("failed to watch {}", runtime.source_root.display()))?;
     }
 
-    if let Some(parent) = shared_component.parent() {
+    if let Some(parent) = shared_component.and_then(Path::parent) {
         watcher
             .watch(parent, RecursiveMode::NonRecursive)
             .with_context(|| format!("failed to watch shared component {}", parent.display()))?;
     }
 
-    let config_root = repo_root.join(".github").join("config");
-    watcher
-        .watch(&config_root, RecursiveMode::Recursive)
-        .with_context(|| {
-            format!(
-                "failed to watch deployment configs {}",
-                config_root.display()
-            )
-        })?;
+    if let Some(config_root) = config_root {
+        watcher
+            .watch(config_root, RecursiveMode::Recursive)
+            .with_context(|| {
+                format!(
+                    "failed to watch deployment configs {}",
+                    config_root.display()
+                )
+            })?;
+    }
+
+    let mut external_catalog_parents = HashSet::new();
+    for runtime in runtimes.iter() {
+        if let Some(catalog) = &runtime.shared_file
+            && !catalog.starts_with(&runtime.source_root)
+            && let Some(parent) = catalog.parent()
+        {
+            external_catalog_parents.insert(parent.to_path_buf());
+        }
+    }
+    for parent in external_catalog_parents {
+        watcher
+            .watch(&parent, RecursiveMode::NonRecursive)
+            .with_context(|| {
+                format!(
+                    "failed to watch shared-string catalog in {}",
+                    parent.display()
+                )
+            })?;
+    }
 
     let settle_ms = args.settle_ms.max(25);
     let settle = Duration::from_millis(settle_ms);
@@ -332,6 +507,7 @@ fn watch(
 
         let mut touched: Vec<HashSet<PathBuf>> =
             (0..runtimes.len()).map(|_| HashSet::new()).collect();
+        let mut catalog_changed = vec![false; runtimes.len()];
         let mut shared_changed = false;
         let mut watcher_error = false;
         let mut topology_changed = false;
@@ -340,13 +516,19 @@ fn watch(
             match event {
                 Ok(Event { paths, .. }) => {
                     for path in paths {
-                        if path.starts_with(&config_root) {
+                        if config_root.is_some_and(|root| path.starts_with(root)) {
                             topology_changed = true;
-                        } else if path == shared_component {
+                        } else if shared_component.is_some_and(|component| path == component) {
                             shared_changed = true;
                         } else {
                             for (index, runtime) in runtimes.iter().enumerate() {
-                                if path.starts_with(&runtime.source_root) {
+                                if runtime
+                                    .shared_file
+                                    .as_ref()
+                                    .is_some_and(|file| path == *file)
+                                {
+                                    catalog_changed[index] = true;
+                                } else if path.starts_with(&runtime.source_root) {
                                     touched[index].insert(path.clone());
                                 }
                             }
@@ -368,7 +550,8 @@ fn watch(
         }
 
         for (index, runtime) in runtimes.iter_mut().enumerate() {
-            if touched[index].is_empty() && !shared_changed && !watcher_error {
+            let force_all = shared_changed || catalog_changed[index] || watcher_error;
+            if touched[index].is_empty() && !force_all {
                 continue;
             }
 
@@ -387,14 +570,10 @@ fn watch(
                 }
             };
             let mut changes = diff_snapshots(&runtime.snapshot, &current);
-            if shared_changed || watcher_error {
+            if force_all {
                 changes.push(Change {
                     kind: ChangeKind::RebuildAll,
-                    path: if shared_changed {
-                        shared_component.to_path_buf()
-                    } else {
-                        runtime.source_root.clone()
-                    },
+                    path: runtime.source_root.clone(),
                 });
             }
             if changes.is_empty() {
@@ -413,11 +592,7 @@ fn watch(
             println!(
                 "{}: {updated} updated, {deleted} deleted{}",
                 runtime.deployment.source_folder,
-                if shared_changed || watcher_error {
-                    ", full invalidation"
-                } else {
-                    ""
-                }
+                if force_all { ", full invalidation" } else { "" }
             );
 
             *sequence += 1;
@@ -425,7 +600,7 @@ fn watch(
                 &runtime.source_root,
                 &runtime.output_root,
                 &changes,
-                runtime.deployment.use_shared_strings,
+                runtime.shared_file.as_deref(),
                 *sequence,
                 stop,
             ) {
@@ -462,16 +637,156 @@ fn watch(
     Ok(())
 }
 
-fn select_deployments(
-    deployments: Vec<Deployment>,
-    ports: &[u16],
-    sites: &[String],
-) -> Result<Vec<(Deployment, u16)>> {
-    if sites.is_empty() {
-        validate_ports(ports, deployments.len())?;
-        return Ok(deployments.into_iter().zip(ports.iter().copied()).collect());
+fn build_site_plans(
+    args: &Args,
+    orc_root: Option<&Path>,
+    single_root: Option<&Path>,
+) -> Result<Vec<SitePlan>> {
+    if let Some(source_root) = single_root {
+        if !args.sites.is_empty() || args.site_selection.is_some() || args.port_selection.is_some()
+        {
+            bail!("--single-dir does not accept ORC site selections; use --ports <PORT> if needed");
+        }
+        let port = match args.ports.as_slice() {
+            [] => 4000,
+            [port] if *port > 0 => *port,
+            [_] => bail!("site port 0 is not supported"),
+            _ => bail!("--single-dir accepts exactly one --ports value"),
+        };
+        let source_label = source_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("site")
+            .to_owned();
+        let use_shared_strings = args.shared_file.is_some() || args.sharedstrings.unwrap_or(false);
+        let shared_file =
+            resolve_shared_catalog(source_root, args.shared_file.as_deref(), use_shared_strings)?;
+        let deployment = Deployment {
+            workflow_name: "Standalone Preview".to_owned(),
+            source_folder: source_label.clone(),
+            target_repo: source_label,
+            target_branch: "local".to_owned(),
+            token_name: "none".to_owned(),
+            use_shared_strings,
+            config_path: args
+                .runtime_dir
+                .clone()
+                .unwrap_or_else(|| PathBuf::from("GenerateConfig.fsx")),
+        };
+        return Ok(vec![SitePlan {
+            deployment,
+            source_root: source_root.to_path_buf(),
+            port,
+            shared_file,
+        }]);
     }
 
+    let orc_root = orc_root.context("ORC topology mode requires --orc-dir")?;
+    let selected = select_deployments(discover(orc_root)?, args)?;
+    if args.shared_file.is_some() && selected.len() != 1 {
+        bail!("--shared-file requires exactly one selected ORC site");
+    }
+
+    selected
+        .into_iter()
+        .map(|(mut deployment, port)| {
+            let source_root =
+                canonical_directory(&orc_root.join(&deployment.source_folder), "site source")?;
+            let use_shared_strings = args.sharedstrings.unwrap_or(deployment.use_shared_strings)
+                || args.shared_file.is_some();
+            deployment.use_shared_strings = use_shared_strings;
+            let shared_file = resolve_shared_catalog(
+                &source_root,
+                args.shared_file.as_deref(),
+                use_shared_strings,
+            )?;
+            Ok(SitePlan {
+                deployment,
+                source_root,
+                port,
+                shared_file,
+            })
+        })
+        .collect()
+}
+
+fn resolve_shared_catalog(
+    source_root: &Path,
+    configured: Option<&Path>,
+    enabled: bool,
+) -> Result<Option<PathBuf>> {
+    if !enabled {
+        return Ok(None);
+    }
+
+    let configured = configured.unwrap_or_else(|| Path::new("strings/sharedstrings.fs"));
+    let candidate = if configured.is_absolute() {
+        configured.to_path_buf()
+    } else {
+        source_root.join(configured)
+    };
+    canonical_file(&candidate, "shared-string catalog").map(Some)
+}
+
+fn select_deployments(deployments: Vec<Deployment>, args: &Args) -> Result<Vec<(Deployment, u16)>> {
+    if let Some(selection) = &args.site_selection {
+        if !args.ports.is_empty() || !args.sites.is_empty() {
+            bail!("positional SITE/PORT selections cannot be combined with --ports or --sites");
+        }
+        let port_selection = args
+            .port_selection
+            .as_deref()
+            .context("the positional SITE selection requires a matching PORT selection")?;
+        let sources = parse_csv(selection, "site selection")?;
+        let ports = parse_port_csv(port_selection)?;
+        validate_ports(&ports, sources.len())?;
+
+        let mut available: HashMap<_, _> = deployments
+            .into_iter()
+            .map(|deployment| (deployment.source_folder.to_ascii_lowercase(), deployment))
+            .collect();
+        let mut selected = Vec::new();
+        for (source, port) in sources.into_iter().zip(ports) {
+            let key = source.trim_matches('/').to_ascii_lowercase();
+            let deployment = available.remove(&key).with_context(|| {
+                format!("no deploy-*.fs definition selects SourceFolder '{source}'")
+            })?;
+            selected.push((deployment, port));
+        }
+        return Ok(selected);
+    }
+
+    if !args.sites.is_empty() {
+        return select_named_deployments(deployments, &args.sites);
+    }
+
+    if !args.ports.is_empty() {
+        validate_ports(&args.ports, deployments.len())?;
+        return Ok(deployments
+            .into_iter()
+            .zip(args.ports.iter().copied())
+            .collect());
+    }
+
+    deployments
+        .into_iter()
+        .enumerate()
+        .map(|(index, deployment)| {
+            let port = 4000_u32
+                .checked_add(index as u32)
+                .filter(|port| *port <= u16::MAX as u32)
+                .context("too many sites to assign default preview ports")?
+                as u16;
+            Ok((deployment, port))
+        })
+        .collect()
+}
+
+fn select_named_deployments(
+    deployments: Vec<Deployment>,
+    sites: &[String],
+) -> Result<Vec<(Deployment, u16)>> {
     let mut requested = HashMap::new();
     let mut requested_ports = HashSet::new();
     for assignment in sites {
@@ -520,6 +835,30 @@ fn select_deployments(
     Ok(selected)
 }
 
+fn parse_csv(value: &str, label: &str) -> Result<Vec<String>> {
+    let values: Vec<_> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if values.is_empty() {
+        bail!("{label} is empty");
+    }
+    Ok(values)
+}
+
+fn parse_port_csv(value: &str) -> Result<Vec<u16>> {
+    parse_csv(value, "port selection")?
+        .into_iter()
+        .map(|value| {
+            value
+                .parse::<u16>()
+                .with_context(|| format!("invalid preview port '{value}'"))
+        })
+        .collect()
+}
+
 fn validate_ports(ports: &[u16], site_count: usize) -> Result<()> {
     if ports.len() != site_count {
         bail!(
@@ -544,6 +883,49 @@ fn canonical_directory(path: &Path, label: &str) -> Result<PathBuf> {
     }
     path.canonicalize()
         .with_context(|| format!("failed to resolve {label} {}", path.display()))
+}
+
+fn canonical_file(path: &Path, label: &str) -> Result<PathBuf> {
+    if !path.is_file() {
+        bail!("{label} not found: {}", path.display());
+    }
+    path.canonicalize()
+        .with_context(|| format!("failed to resolve {label} {}", path.display()))
+}
+
+fn resolve_runtime(orc_root: Option<&Path>, configured: Option<&Path>) -> Result<PathBuf> {
+    let configured = match configured {
+        Some(path) => path,
+        None if orc_root.is_some() => Path::new("GenerateConfig.fsx"),
+        None => bail!("--runtime-dir <GenerateConfig.fsx> is required with --single-dir"),
+    };
+    let base = match orc_root {
+        Some(root) => root.to_path_buf(),
+        None => std::env::current_dir().context("failed to resolve the current directory")?,
+    };
+    let candidate = if configured.is_absolute() {
+        configured.to_path_buf()
+    } else {
+        base.join(configured)
+    };
+    let candidate = if candidate.is_dir() {
+        candidate.join("GenerateConfig.fsx")
+    } else {
+        candidate
+    };
+    canonical_file(&candidate, "ORC rendering runtime")
+}
+
+fn validate_separate_tree(
+    left: &Path,
+    right: &Path,
+    left_label: &str,
+    right_label: &str,
+) -> Result<()> {
+    if left == right || left.starts_with(right) || right.starts_with(left) {
+        bail!("the {left_label} must be separate from and cannot contain the {right_label}");
+    }
+    Ok(())
 }
 
 fn print_site_table(runtimes: &[SiteRuntime]) {
