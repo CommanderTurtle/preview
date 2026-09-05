@@ -7,6 +7,70 @@ use std::process::{Child, Command};
 
 const GITHUB_PAGES_COMPAT: &str = include_str!("../runtime/github_pages_compat.rb");
 
+#[cfg(all(test, windows))]
+mod lifecycle_tests {
+    use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stopping_reaps_descendants_even_after_parent_shell_exits() {
+        let fixture = crate::PreviewOutput::create(None).unwrap();
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let server = fixture.path.join("listener.ps1");
+        fs::write(&server, format!(
+            "$listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,{port})\n$listener.Start()\nwhile ($true) {{ Start-Sleep -Milliseconds 100 }}")).unwrap();
+        let parent = fixture.path.join("parent.ps1");
+        fs::write(&parent, format!(
+            "$exe = (Get-Process -Id $PID).Path\nStart-Process -FilePath $exe -WindowStyle Hidden -ArgumentList '-NoProfile -File \"{}\"'\nexit 0",
+            external_path(&server))).unwrap();
+        let mut process =
+            ServerProcess::launch_mode("powershell.exe", "test-only", &parent, true).unwrap();
+        let until = Instant::now() + Duration::from_secs(12);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < until, "fixture listener did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        while process.exited().unwrap().is_none() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        process.stop();
+        process.stop(); // idempotent, including an already-exited parent
+        let until = Instant::now() + Duration::from_secs(3);
+        while TcpListener::bind(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < until, "descendant retained port {port}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    #[test]
+    fn dropping_running_server_releases_its_port() {
+        let fixture = crate::PreviewOutput::create(None).unwrap();
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let script = fixture.path.join("listener with spaces.ps1");
+        fs::write(&script, format!(
+            "$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,{port})\n$l.Start()\nWrite-Output 'fixture ready'\nwhile ($true) {{ Start-Sleep -Milliseconds 100 }}")).unwrap();
+        let process =
+            ServerProcess::launch_mode("powershell.exe", "drop-test", &script, true).unwrap();
+        let until = Instant::now() + Duration::from_secs(12);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(process);
+        assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
+    }
+}
+
 pub struct ServerSpec {
     pub deployment: Deployment,
     pub framework: Framework,
@@ -18,86 +82,114 @@ pub struct ServerSpec {
 }
 
 pub struct ServerProcess {
-    site: String,
     child: Child,
+    tree: Option<crate::process_tree::ProcessTree>,
 }
 
 impl ServerProcess {
-    pub fn launch(powershell: &str, site: &str, script: &Path) -> Result<Self> {
-        #[cfg(windows)]
-        let mut command = {
-            // Launching pwsh directly with CREATE_NEW_CONSOLE still inherits Rust's
-            // redirected standard handles. That produces a visible but blank
-            // console whenever the coordinator itself is logged or hidden.
-            // Start-Process gives the server its own console handles, while this
-            // wrapper remains its parent so taskkill /T can stop the whole tree.
-            let mut wrapper = Command::new(powershell);
-            wrapper
-                .arg("-NoLogo")
-                .arg("-NoProfile")
-                .arg("-NonInteractive")
-                .arg("-Command")
-                .arg(
-                    "$argumentLine = '-NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -File \"' + $env:ORC_PREVIEW_SCRIPT.Replace('\"', '\\\"') + '\"'; \
-                     $server = Start-Process -FilePath $env:ORC_PREVIEW_POWERSHELL -ArgumentList $argumentLine -WindowStyle Normal -PassThru; \
-                     $server.WaitForExit(); exit $server.ExitCode",
-                )
-                .env("ORC_PREVIEW_POWERSHELL", powershell)
-                // Windows PowerShell treats the filesystem's verbatim `\\?\`
-                // prefix as an untrusted/unsupported script location. Keep
-                // canonical paths internally, but cross the process boundary
-                // with an ordinary drive or UNC path.
-                .env("ORC_PREVIEW_SCRIPT", external_path(script));
-            wrapper
-        };
-
-        #[cfg(not(windows))]
+    pub fn launch_mode(powershell: &str, site: &str, script: &Path, managed: bool) -> Result<Self> {
+        use std::io::Write;
+        use std::process::Stdio;
         let mut command = Command::new(powershell);
-        #[cfg(not(windows))]
+        command.args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+        ]);
+        if managed {
+            command
+                .arg("$null = [Console]::ReadLine(); & $env:ORC_PREVIEW_SCRIPT; exit $LASTEXITCODE")
+                .env("ORC_PREVIEW_MANAGED", "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        } else {
+            #[cfg(windows)]
+            command.arg(
+                "$null = [Console]::ReadLine(); \
+                 $argumentLine = '-NoLogo -NoProfile -NoExit -ExecutionPolicy Bypass -File \"' + $env:ORC_PREVIEW_SCRIPT.Replace('\"', '\\\"') + '\"'; \
+                 $server = Start-Process -FilePath $env:ORC_PREVIEW_POWERSHELL -ArgumentList $argumentLine -WindowStyle Normal -PassThru; \
+                 $server.WaitForExit(); exit $server.ExitCode");
+            #[cfg(not(windows))]
+            command.arg(
+                "$null = [Console]::ReadLine(); & $env:ORC_PREVIEW_SCRIPT; exit $LASTEXITCODE",
+            );
+        }
         command
-            .arg("-NoLogo")
-            .arg("-NoProfile")
-            .arg("-NoExit")
-            .arg("-File")
-            .arg(script);
-
-        let child = command.spawn().with_context(|| {
-            format!("failed to launch visible PowerShell server for {site} with '{powershell}'")
-        })?;
-        Ok(Self {
-            site: site.to_owned(),
+            .env("ORC_PREVIEW_SCRIPT", external_path(script))
+            .env("ORC_PREVIEW_POWERSHELL", powershell)
+            .stdin(Stdio::piped());
+        crate::process_tree::quiet(&mut command);
+        crate::process_tree::group(&mut command);
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("failed to launch {site} with '{powershell}'"))?;
+        let tree = match crate::process_tree::ProcessTree::attach(&child) {
+            Ok(tree) => tree,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        let mut process = Self {
             child,
-        })
+            tree: Some(tree),
+        };
+        if managed {
+            for pipe in [
+                process
+                    .child
+                    .stdout
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+                process
+                    .child
+                    .stderr
+                    .take()
+                    .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let name = site.to_owned();
+                std::thread::spawn(move || {
+                    crate::managed::lines(pipe, |text| {
+                        crate::managed::emit(crate::managed::Event::Log {
+                            site: name.clone(),
+                            text,
+                        });
+                    })
+                });
+            }
+        }
+        process
+            .child
+            .stdin
+            .take()
+            .context("server input unavailable")?
+            .write_all(b"run\n")?;
+        Ok(process)
+    }
+
+    pub fn exited(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait().context("poll framework process")
     }
 
     pub fn stop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_some() {
-            return;
+        // Kill the owned tree even if the shell has already exited.
+        if let Some(tree) = self.tree.take() {
+            tree.terminate();
         }
-
-        #[cfg(windows)]
-        {
-            let status = Command::new("taskkill")
-                .arg("/PID")
-                .arg(self.child.id().to_string())
-                .arg("/T")
-                .arg("/F")
-                .status();
-            if !matches!(status, Ok(value) if value.success()) {
-                eprintln!(
-                    "warning: could not stop the complete {} process tree; killing PowerShell",
-                    self.site
-                );
-                let _ = self.child.kill();
-            }
-        }
-
-        #[cfg(not(windows))]
-        {
-            let _ = self.child.kill();
-        }
-
         let _ = self.child.wait();
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -415,6 +507,7 @@ fn build_script(
         "catch {".to_owned(),
         "    Write-Host ''".to_owned(),
         "    Write-Host $_ -ForegroundColor Red".to_owned(),
+        "    if ($env:ORC_PREVIEW_MANAGED -eq '1') { exit 1 }".to_owned(),
         "    Write-Host 'The console is being kept open for inspection.' -ForegroundColor Yellow"
             .to_owned(),
         "}".to_owned(),

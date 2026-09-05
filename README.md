@@ -17,7 +17,65 @@ cd preview
 cargo build --release
 ```
 
-## Direct preview
+## Native dashboard
+
+Double-click `target/release/orc-preview.exe` (no arguments), or run
+`orc-preview --gui`. The GUI is compiled into the same Cargo binary using
+egui's native OpenGL renderer: no browser runtime, Electron, or GUI web server.
+Explicit CLI arguments continue to run the original console workflow.
+On Windows the EXE retains console-subsystem semantics so PowerShell waits and
+receives exit codes. GUI mode immediately detaches that console; Explorer may
+briefly show it during startup, but no console stays open beside the dashboard.
+
+- Select sites and ports, then **Start selected**. Nothing launches automatically.
+- **Refresh** re-renders one mirror, re-detects its framework, regenerates its
+  launch configuration and restarts just that server. Use it after Zensical nav,
+  Vite config or Jekyll YAML changes. Normal saves still use the existing watcher.
+- Each site has **Stop / Start**, framework/status, port and an **Open** link.
+  A responding TCP port is shown as running; this is not an HTTP health guarantee.
+- Logs stay in the window, with per-site filtering, text search, follow, copy,
+  save and clear. Memory is bounded to 4,000 lines; unusually verbose output may
+  be dropped from the display. There are no per-server consoles in GUI mode.
+- **Stop session** and closing the window stop the owned process trees before
+  deleting disposable output. A stalled shutdown gets 12 seconds, then the GUI
+  terminates only its own worker tree. Windows job objects contain descendants
+  even when a launcher exits early. Source repositories are never deleted.
+- **Reuse framework downloads** selects a shared cache; leaving it off gives a
+  fresh disposable environment. **Keep rendered mirrors** also preserves native
+  build/dependency folders. Switching either off does not delete an existing
+  persistent folder. No generic recursive "clear cache" button is provided.
+
+The dashboard reads the same `.env` / `.env.example` settings as the launcher.
+It looks in the current Preview checkout, then beside/above the executable;
+embedded defaults also let a copied EXE start without companion files. Paths
+resolve relative to the selected settings file. **Load**, **Reload**, **Save**,
+folder browsing and **Discover sites** make the configuration explicit. Settings
+are saved only when requested. `ORC_OUTPUT` is an optional GUI-only output path.
+An unchecked site is omitted from saved selections; **Discover sites** restores
+all available targets to the selection list. Topology changes still stop the
+coordinator safely; reload/discover and start a new session afterward.
+
+```powershell
+orc-preview --gui --config C:\preview-settings\.env
+orc-preview --gui --orc-dir C:\src\orc
+# Existing direct / standalone CLI usage remains supported below.
+```
+
+Internally the GUI owns one hidden coordinator. A private stdin/stdout protocol
+carries control actions and tagged logs; no network control port is opened.
+The coordinator uses the same renderer, theme cache, launch scripts and watcher
+as the CLI. Framework runtimes still need to be installed as described below.
+
+Tests: `cargo test` covers settings, bounded logs, native layout and Windows
+process cleanup. The opt-in real renderer/Bun test uses a disposable sample site,
+not the user's deployment targets:
+
+```powershell
+$env:ORC_TEST_RUNTIME = 'C:\src\orc\GenerateConfig.fsx'
+cargo test --test managed_smoke -- --ignored --nocapture
+```
+
+## Direct CLI preview
 
 Preview runs the canonical renderer from the ORC checkout; there is no copied
 or embedded `GenerateConfig.fsx` runtime in this repository. The common cases

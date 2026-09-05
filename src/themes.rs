@@ -420,7 +420,7 @@ fn external_path(path: &Path) -> String {
 }
 
 fn run_git_at(working_directory: &Path, arguments: &[&str]) -> Result<()> {
-    let status = Command::new("git")
+    let status = crate::process_tree::quiet(&mut Command::new("git"))
         .args(arguments)
         .current_dir(working_directory)
         .status()
@@ -432,7 +432,7 @@ fn run_git_at(working_directory: &Path, arguments: &[&str]) -> Result<()> {
 }
 
 fn git_output(checkout_root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = Command::new("git")
+    let output = crate::process_tree::quiet(&mut Command::new("git"))
         .arg("-C")
         .arg(checkout_root)
         .args(arguments)

@@ -147,7 +147,7 @@ fn github_owner_from_checkout(repo_root: &Path, depth: usize) -> Option<String> 
         return None;
     }
 
-    let output = Command::new("git")
+    let output = crate::process_tree::quiet(&mut Command::new("git"))
         .args(["config", "--get", "remote.origin.url"])
         .current_dir(repo_root)
         .output()

@@ -98,6 +98,7 @@ impl RenderEngine {
             command.arg(format!("--shared-file={}", path.display()));
         }
 
+        crate::process_tree::quiet(&mut command);
         let mut child = command
             .spawn()
             .with_context(|| format!("failed to launch .NET executable '{}'", self.dotnet))?;

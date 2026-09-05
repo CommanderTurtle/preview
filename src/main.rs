@@ -1,4 +1,8 @@
 mod deploy;
+mod gui;
+mod gui_config;
+mod managed;
+mod process_tree;
 mod renderer;
 mod servers;
 mod themes;
@@ -27,6 +31,17 @@ use themes::ThemeLayer;
     about = "Render and serve ORC deploy targets or one standalone F# site"
 )]
 struct Args {
+    /// Open the native dashboard (also the default when double-clicked without arguments).
+    #[arg(long)]
+    gui: bool,
+
+    /// Dashboard .env settings file. The CLI's existing arguments remain unchanged.
+    #[arg(long, value_name = "FILE", requires = "gui")]
+    config: Option<PathBuf>,
+
+    #[arg(long, hide = true)]
+    managed: bool,
+
     /// ORC checkout containing GenerateConfig.fsx and deploy definitions.
     #[arg(long = "orc-dir", alias = "repo", value_name = "DIR")]
     orc_dir: Option<PathBuf>,
@@ -177,7 +192,39 @@ impl Drop for PreviewOutput {
 }
 
 fn main() -> Result<()> {
+    let is_gui = std::env::args_os().len() == 1 || std::env::args().any(|arg| arg == "--gui");
+    #[cfg(windows)]
+    if is_gui {
+        // Keep the console PE subsystem so existing PowerShell invocations wait
+        // and receive exit codes. A double-clicked GUI releases its automatically
+        // allocated console; detaching never closes a caller's shared terminal.
+        unsafe {
+            windows_sys::Win32::System::Console::FreeConsole();
+        }
+    }
     let args = Args::parse();
+    if is_gui {
+        return gui::run(args);
+    }
+    if args.managed {
+        // The dashboard assigns the job before granting permission to spawn tools.
+        let mut gate = String::new();
+        std::io::stdin().read_line(&mut gate)?;
+        if gate.trim() != "run" {
+            bail!("dashboard launch handshake missing");
+        }
+    }
+    run(args)
+}
+
+fn run(args: Args) -> Result<()> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let controls = args.managed.then(|| managed::input(Arc::clone(&stop)));
+    let stop_for_handler = Arc::clone(&stop);
+    ctrlc::set_handler(move || {
+        stop_for_handler.store(true, Ordering::SeqCst);
+    })
+    .context("failed to install Ctrl+C handler")?;
     let orc_root = args
         .orc_dir
         .as_deref()
@@ -270,12 +317,12 @@ fn main() -> Result<()> {
         )?;
     }
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_for_handler = Arc::clone(&stop);
-    ctrlc::set_handler(move || {
-        stop_for_handler.store(true, Ordering::SeqCst);
-    })
-    .context("failed to install Ctrl+C handler")?;
+    if args.managed {
+        managed::emit(managed::Event::Session {
+            output: output_root.display().to_string(),
+            cache: cache_root.display().to_string(),
+        });
+    }
 
     let engine = RenderEngine::create(
         args.dotnet.clone(),
@@ -302,6 +349,9 @@ fn main() -> Result<()> {
     println!();
 
     for (index, plan) in plans.into_iter().enumerate() {
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let SitePlan {
             deployment,
             source_root,
@@ -357,6 +407,13 @@ fn main() -> Result<()> {
             theme_config_mode: theme.as_ref().map(ThemeLayer::config_mode),
         };
         let launch_script = prepare_launch_script(&spec, &state_root, &cache_root)?;
+        if args.managed {
+            managed::emit(managed::Event::Site {
+                name: deployment.source_folder.clone(),
+                framework: framework.label().into(),
+                port,
+            });
+        }
         runtimes.push(SiteRuntime {
             deployment,
             source_root,
@@ -394,14 +451,26 @@ fn main() -> Result<()> {
 
     let mut server_processes = Vec::new();
     for runtime in &runtimes {
-        match ServerProcess::launch(
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        match ServerProcess::launch_mode(
             &args.powershell,
             &runtime.deployment.source_folder,
             &runtime.launch_script,
+            args.managed,
         ) {
-            Ok(process) => server_processes.push(process),
+            Ok(process) => {
+                server_processes.push(Some(process));
+                if args.managed {
+                    managed::emit(managed::Event::Status {
+                        name: runtime.deployment.source_folder.clone(),
+                        state: "Starting".into(),
+                    });
+                }
+            }
             Err(error) => {
-                for process in server_processes.iter_mut().rev() {
+                for process in server_processes.iter_mut().rev().flatten() {
                     process.stop();
                 }
                 return Err(error);
@@ -409,6 +478,9 @@ fn main() -> Result<()> {
         }
     }
 
+    if args.managed {
+        managed::emit(managed::Event::Ready);
+    }
     let preview_result = watch(
         &args,
         &state_root,
@@ -418,10 +490,14 @@ fn main() -> Result<()> {
         &mut runtimes,
         &stop,
         &mut sequence,
+        &cache_root,
+        github_owner.as_deref(),
+        &mut server_processes,
+        controls.as_ref(),
     );
 
     println!("Stopping preview servers...");
-    for process in server_processes.iter_mut().rev() {
+    for process in server_processes.iter_mut().rev().flatten() {
         process.stop();
     }
     preview_result
@@ -437,6 +513,10 @@ fn watch(
     runtimes: &mut [SiteRuntime],
     stop: &AtomicBool,
     sequence: &mut u64,
+    cache_root: &Path,
+    github_owner: Option<&str>,
+    processes: &mut [Option<ServerProcess>],
+    controls: Option<&mpsc::Receiver<managed::Control>>,
 ) -> Result<()> {
     let (event_tx, event_rx) = mpsc::channel();
     let mut watcher: RecommendedWatcher = notify::recommended_watcher(move |event| {
@@ -493,6 +573,41 @@ fn watch(
     println!("Press Ctrl+C in this window to stop every preview server.");
 
     while !stop.load(Ordering::SeqCst) {
+        if let Some(controls) = controls {
+            for control in controls.try_iter() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Err(error) = control_site(
+                    control,
+                    args,
+                    engine,
+                    runtimes,
+                    processes,
+                    state_root,
+                    cache_root,
+                    github_owner,
+                    sequence,
+                    stop,
+                ) {
+                    eprintln!("Site control failed: {error:#}");
+                }
+            }
+        }
+        for (runtime, process) in runtimes.iter().zip(processes.iter_mut()) {
+            if let Some(child) = process.as_mut()
+                && let Some(status) = child.exited()?
+            {
+                eprintln!("{} exited with {status}", runtime.deployment.source_folder);
+                *process = None;
+                if args.managed {
+                    managed::emit(managed::Event::Status {
+                        name: runtime.deployment.source_folder.clone(),
+                        state: format!("Exited ({status})"),
+                    });
+                }
+            }
+        }
         let first = match event_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(event) => event,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -635,6 +750,108 @@ fn watch(
 
     println!("ORC preview watcher stopped.");
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn control_site(
+    control: managed::Control,
+    args: &Args,
+    engine: &RenderEngine,
+    runtimes: &mut [SiteRuntime],
+    processes: &mut [Option<ServerProcess>],
+    state_root: &Path,
+    cache_root: &Path,
+    github_owner: Option<&str>,
+    sequence: &mut u64,
+    stop: &AtomicBool,
+) -> Result<()> {
+    use managed::{Control, Event, emit};
+    let (site, refresh, stop_only) = match control {
+        Control::Refresh { site } => (site, true, false),
+        Control::Start { site } => (site, false, false),
+        Control::StopSite { site } => (site, false, true),
+        Control::Stop => return Ok(()),
+    };
+    let index = runtimes
+        .iter()
+        .position(|r| r.deployment.source_folder == site)
+        .context("unknown preview site")?;
+    if !refresh && !stop_only && processes[index].is_some() {
+        return Ok(());
+    }
+    if let Some(mut process) = processes[index].take() {
+        process.stop();
+    }
+    emit(Event::Status {
+        name: site.clone(),
+        state: if stop_only { "Stopped" } else { "Refreshing" }.into(),
+    });
+    if stop_only {
+        return Ok(());
+    }
+    let runtime = &mut runtimes[index];
+    let result = (|| -> Result<()> {
+        *sequence += 1;
+        refresh_site(
+            engine,
+            &runtime.source_root,
+            &runtime.output_root,
+            state_root,
+            &runtime.state_key,
+            runtime.shared_file.as_deref(),
+            *sequence,
+            stop,
+        )?;
+        if stop.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        runtime.framework = detect_framework(&runtime.output_root);
+        runtime.theme = if runtime.framework == Framework::GitHubPages {
+            ThemeLayer::prepare(
+                &runtime.output_root,
+                state_root,
+                cache_root,
+                &runtime.state_key,
+                &managed_output_paths(&runtime.source_root)?,
+            )?
+        } else {
+            None
+        };
+        runtime.snapshot = scan_tree(&runtime.source_root, None, &HashSet::new())?;
+        let spec = ServerSpec {
+            deployment: runtime.deployment.clone(),
+            framework: runtime.framework,
+            site_root: runtime.output_root.clone(),
+            port: runtime.port,
+            livereload_port: runtime.livereload_port,
+            github_owner: github_owner.map(str::to_owned),
+            theme_config_mode: runtime.theme.as_ref().map(ThemeLayer::config_mode),
+        };
+        runtime.launch_script = prepare_launch_script(&spec, state_root, cache_root)?;
+        processes[index] = Some(ServerProcess::launch_mode(
+            &args.powershell,
+            &site,
+            &runtime.launch_script,
+            true,
+        )?);
+        emit(Event::Site {
+            name: site.clone(),
+            framework: runtime.framework.label().into(),
+            port: runtime.port,
+        });
+        emit(Event::Status {
+            name: site.clone(),
+            state: "Starting".into(),
+        });
+        Ok(())
+    })();
+    if let Err(error) = &result {
+        emit(Event::Status {
+            name: site,
+            state: format!("Failed: {error}"),
+        });
+    }
+    result
 }
 
 fn build_site_plans(
