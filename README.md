@@ -19,6 +19,8 @@ cargo build --release
 
 ## Native dashboard
 
+<img width="1131" height="1539" alt="image" src="https://github.com/user-attachments/assets/2c630646-4c93-4285-bc32-a430f880e055" />
+
 Double-click `target/release/orc-preview.exe` (no arguments), or run
 `orc-preview --gui`. The GUI is compiled into the same Cargo binary using
 egui's native OpenGL renderer: no browser runtime, Electron, or GUI web server.
