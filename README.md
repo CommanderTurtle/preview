@@ -19,7 +19,7 @@ cargo build --release
 
 ## Native dashboard
 
-<img width="1189" height="832" alt="image" src="https://github.com/user-attachments/assets/dd8e8270-f32d-4c9e-bd88-f5ae3820b949" />
+<img width="2404" height="1642" alt="preview" src="https://github.com/user-attachments/assets/193d899c-29c2-4752-bae3-cfe05dd4bc72" />
 
 Double-click `target/release/orc-preview.exe` (no arguments), or run
 `orc-preview --gui`. The GUI is compiled into the same Cargo binary using
