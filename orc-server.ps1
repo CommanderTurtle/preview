@@ -59,13 +59,32 @@ foreach ($required in @('ORC_REPOSITORY', 'ORC_DOTNET', 'ORC_POWERSHELL', 'ORC_S
     }
 }
 
-$repo = Resolve-FromRoot ([string]$config['ORC_REPOSITORY'])
+function Resolve-OrcCheckout([string]$Configured) {
+    # Mirrors Preview's settings resolution: the path, its 'orc' child, then its parent.
+    $candidates = @($Configured, [IO.Path]::Combine($Configured, 'orc'))
+    $parent = [IO.Directory]::GetParent($Configured)
+    if ($null -ne $parent) {
+        $candidates += $parent.FullName
+    }
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath ([IO.Path]::Combine($candidate, 'src', 'shared', 'Components.fs')) -PathType Leaf) {
+            return $candidate
+        }
+    }
+    return $null
+}
+
+$configuredRepository = Resolve-FromRoot ([string]$config['ORC_REPOSITORY'])
+$repo = Resolve-OrcCheckout $configuredRepository
+if ($null -eq $repo) {
+    throw "ORC_REPOSITORY is not a complete ORC checkout: $configuredRepository (also checked its 'orc' child and parent)"
+}
+if ($repo -ne $configuredRepository) {
+    Write-Host "Resolved ORC_REPOSITORY to $repo" -ForegroundColor DarkGray
+}
 $cache = $null
 if ($config.Contains('ORC_CACHE') -and -not [String]::IsNullOrWhiteSpace([string]$config['ORC_CACHE'])) {
     $cache = Resolve-FromRoot ([string]$config['ORC_CACHE'])
-}
-if (-not (Test-Path -LiteralPath (Join-Path $repo 'src\shared\Components.fs') -PathType Leaf)) {
-    throw "ORC_REPOSITORY is not a complete ORC checkout: $repo"
 }
 
 $siteArguments = [Collections.Generic.List[string]]::new()
@@ -101,7 +120,9 @@ if ([IO.Directory]::GetParent($session).FullName.TrimEnd('\', '/') -ne $tempRoot
 }
 
 $manifest = Join-Path $root 'Cargo.toml'
-$binary = Join-Path $root 'target\release\orc-preview.exe'
+# Cargo names the release binary after the target platform; only Windows adds .exe.
+$binaryName = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { 'orc-preview.exe' } else { 'orc-preview' }
+$binary = [IO.Path]::Combine($root, 'target', 'release', $binaryName)
 
 try {
     Write-Host 'Building ORC Preview...' -ForegroundColor Cyan

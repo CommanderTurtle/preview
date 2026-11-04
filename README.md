@@ -50,10 +50,18 @@ briefly show it during startup, but no console stays open beside the dashboard.
 The dashboard reads the same `.env` / `.env.example` settings as the launcher.
 It looks in the current Preview checkout, then beside/above the executable;
 embedded defaults also let a copied EXE start without companion files. Paths
-resolve relative to the selected settings file. **Load**, **Reload**, **Save**,
+resolve relative to the selected settings file. A configured `ORC_REPOSITORY`
+that is not itself a checkout is followed through its `orc` child and then its
+parent, so the default `../orc/orc` also finds a sibling `../orc` clone, and the
+field shows the checkout that was picked. Every `deploy-*.fs` target in that
+checkout is in the list at launch, sorted by source folder; only the configured
+selections are checked, so nothing launches by itself. A checkout that cannot be
+read is reported inside the window at once instead of after **Start**.
+**Load**, **Reload**, **Save**,
 folder browsing and **Discover sites** make the configuration explicit. Settings
 are saved only when requested. `ORC_OUTPUT` is an optional GUI-only output path.
-An unchecked site is omitted from saved selections; **Discover sites** restores
+An unchecked site is omitted from saved selections; **Discover sites** re-reads
+the checkout and restores
 all available targets to the selection list. Topology changes still stop the
 coordinator safely; reload/discover and start a new session afterward.
 
@@ -75,6 +83,14 @@ not the user's deployment targets:
 ```powershell
 $env:ORC_TEST_RUNTIME = 'C:\src\orc\GenerateConfig.fsx'
 cargo test --test managed_smoke -- --ignored --nocapture
+```
+
+The test picks `powershell.exe` on Windows and `pwsh` elsewhere; set
+`ORC_TEST_POWERSHELL` to launch the servers with a different shell. The same run
+on Linux:
+
+```bash
+ORC_TEST_RUNTIME=/src/orc/GenerateConfig.fsx cargo test --test managed_smoke -- --ignored --nocapture
 ```
 
 ## Direct CLI preview
@@ -125,9 +141,14 @@ layout, then run:
 
 The launcher reads the Git-ignored `.env` when present and otherwise uses the
 complete `.env.example` baseline directly.
-The checked-in defaults resolve the adjacent `../orc/orc` checkout and start the
-canonical seven targets. It builds Preview when needed, creates a unique
-rendered environment beneath the Windows temporary directory, and launches the
+The checked-in defaults resolve the adjacent `../orc/orc` checkout, following a
+path that is not a checkout through its `orc` child and then its parent, so a
+sibling `../orc` clone works as well, and start the
+canonical seven targets. It builds Preview when needed, runs the release binary
+for the current platform (`target\release\orc-preview.exe` on Windows and
+`target/release/orc-preview` elsewhere, where `pwsh .\orc-server.ps1` is the
+entry point), creates a unique
+rendered environment beneath the system temporary directory, and launches the
 existing multi-server coordinator. Reusable themes and framework downloads live
 inside that disposable environment by default. Ctrl+C stops every framework
 process tree, then removes the rendered sites, generated launch files, package
@@ -227,7 +248,10 @@ literal assets remain beside native framework output such as `site`, `_site`,
 or `dist`. A startup reconciliation replaces only ORC-managed files, so native
 dependency/build directories can remain warm.
 
-One visible PowerShell console is opened per site. The existing framework
+One visible PowerShell console is opened per site. On Linux and macOS PowerShell
+cannot open its own window, so each framework process still runs independently
+while its output shares the parent terminal; the dashboard is the console view on
+those platforms. The existing framework
 launchers bind to `0.0.0.0`; Netdocs currently follows its upstream Kestrel
 behavior and binds to loopback. The parent prints every loopback URL. Press
 Ctrl+C in the parent console to close the complete process tree.
@@ -304,5 +328,11 @@ true, the preview loads that site's `strings/sharedstrings.fs` helper through
 `open SharedStrings` before rendering its wrappers. Other sites are untouched,
 and the helper never appears in their working mirrors.
 
-When the deploy configuration itself changes, the parent shuts down cleanly.
+A write to a `.github/config/deploy-*.fs` definition is re-read before anything
+is stopped. When the discovered plans are identical the notice says so and every
+server keeps running; only a real difference shuts the parent down, and the
+notice names it, such as `added dio -> dio-pages@main` or
+`app: UseSharedStrings true -> false`. Other files in that folder — workflow
+builders, shared modules, notes — never disturb a running session, and neither
+does a framework or renderer merely opening the folder to read it.
 Restart it with a port for each newly discovered target.

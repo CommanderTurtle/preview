@@ -9,8 +9,11 @@ mod themes;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, builder::BoolishValueParser};
-use deploy::{Deployment, Framework, detect_framework, discover, github_repository_owner};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use deploy::{
+    Deployment, Framework, describe_change, detect_framework, discover, github_repository_owner,
+    is_deploy_definition, topology,
+};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use renderer::{
     Change, ChangeKind, RenderEngine, Snapshot, diff_snapshots, managed_output_paths, refresh_site,
     scan_tree, state_key, update_manifest_from_source,
@@ -268,10 +271,10 @@ fn run(args: Args) -> Result<()> {
         );
     }
 
-    let config_root = orc_root
-        .as_ref()
-        .map(|root| root.join(".github").join("config"));
     let plans = build_site_plans(&args, orc_root.as_deref(), single_root.as_deref())?;
+    // Worth restarting for is a real difference in the discovered plans, not any
+    // notification touching the configuration folder.
+    let startup_topology = orc_root.as_ref().map(|root| discover(root)).transpose()?;
     let github_owner = github_repository_owner(&runtime_root)
         .or_else(|| single_root.as_ref().map(|_| "local-preview".to_owned()));
 
@@ -484,7 +487,8 @@ fn run(args: Args) -> Result<()> {
     let preview_result = watch(
         &args,
         &state_root,
-        config_root.as_deref(),
+        orc_root.as_deref(),
+        startup_topology.as_deref(),
         shared_component.as_deref(),
         &engine,
         &mut runtimes,
@@ -507,7 +511,8 @@ fn run(args: Args) -> Result<()> {
 fn watch(
     args: &Args,
     state_root: &Path,
-    config_root: Option<&Path>,
+    orc_root: Option<&Path>,
+    startup_topology: Option<&[Deployment]>,
     shared_component: Option<&Path>,
     engine: &RenderEngine,
     runtimes: &mut [SiteRuntime],
@@ -536,7 +541,11 @@ fn watch(
             .with_context(|| format!("failed to watch shared component {}", parent.display()))?;
     }
 
-    if let Some(config_root) = config_root {
+    // `.github/config` beside the checkout; only deploy-*.fs inside it can alter
+    // the set of previewable sites.
+    let config_root = orc_root.map(|root| root.join(".github").join("config"));
+
+    if let Some(config_root) = config_root.as_deref() {
         watcher
             .watch(config_root, RecursiveMode::Recursive)
             .with_context(|| {
@@ -625,14 +634,25 @@ fn watch(
         let mut catalog_changed = vec![false; runtimes.len()];
         let mut shared_changed = false;
         let mut watcher_error = false;
-        let mut topology_changed = false;
+        let mut topology_candidate = false;
 
         for event in batch {
             match event {
-                Ok(Event { paths, .. }) => {
+                Ok(Event { kind, paths, .. }) => {
+                    // inotify reports an event for every open of a watched path, and the
+                    // ORC renderer reads the deploy folder on each build. A read is not a
+                    // save: only create/modify/remove events describe a change.
+                    if matches!(kind, EventKind::Access(_)) {
+                        continue;
+                    }
                     for path in paths {
-                        if config_root.is_some_and(|root| path.starts_with(root)) {
-                            topology_changed = true;
+                        if config_root
+                            .as_deref()
+                            .is_some_and(|root| path.starts_with(root))
+                        {
+                            if is_deploy_definition(&path) {
+                                topology_candidate = true;
+                            }
                         } else if shared_component.is_some_and(|component| path == component) {
                             shared_changed = true;
                         } else {
@@ -657,11 +677,29 @@ fn watch(
             }
         }
 
-        if topology_changed {
-            println!(
-                "Deployment configuration changed. Stopping cleanly; restart orc-preview so the new deploy topology can be rediscovered and assigned ports."
-            );
-            break;
+        // A definition save matters only when it changes a plan. Re-read the
+        // definitions and name the difference; an identical file keeps servers up.
+        if topology_candidate {
+            if let Some(root) = orc_root {
+                match discover(root) {
+                    Ok(next) => {
+                        if topology(&next) == topology(startup_topology.unwrap_or_default()) {
+                            println!(
+                                "Deployment files were written; the discovered topology is identical, so the servers keep running."
+                            );
+                        } else {
+                            println!(
+                                "Deployment configuration changed ({}). Stopping cleanly; restart orc-preview so the new deploy topology can be rediscovered and assigned ports.",
+                                describe_change(startup_topology.unwrap_or_default(), &next)
+                            );
+                            break;
+                        }
+                    }
+                    Err(error) => eprintln!(
+                        "A deployment definition was written but cannot be read yet; keeping the running topology until it saves cleanly: {error:#}"
+                    ),
+                }
+            }
         }
 
         for (index, runtime) in runtimes.iter_mut().enumerate() {

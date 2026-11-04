@@ -1,5 +1,7 @@
 use std::process::Command;
 
+// Only the Windows build needs to mutate the builder with a creation flag.
+#[allow(unused_mut)]
 fn cli() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_orc-preview"));
     #[cfg(windows)]

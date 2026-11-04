@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 #[derive(Clone, Debug)]
@@ -71,6 +71,53 @@ pub fn config_file(explicit: Option<&Path>) -> PathBuf {
     exe.parent().unwrap_or(Path::new(".")).join(".env")
 }
 
+/// Lexically flatten `.`/`..` so two spellings of one directory compare equal.
+fn normalized(path: &Path) -> PathBuf {
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if matches!(parts.last(), Some(Component::Normal(_))) => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.iter().collect()
+}
+
+/// Keep a resolved checkout in the style the user wrote it: relative to the
+/// settings file whenever the two share a directory chain.
+fn relative_from(base: &Path, target: &Path) -> String {
+    let (Ok(base), Ok(target)) = (std::path::absolute(base), std::path::absolute(target)) else {
+        return target.display().to_string();
+    };
+    let base = normalized(&base);
+    let target = normalized(&target);
+    let base_parts: Vec<_> = base.components().collect();
+    let target_parts: Vec<_> = target.components().collect();
+    let shared = base_parts
+        .iter()
+        .zip(target_parts.iter())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let ups = base_parts.len() - shared;
+    if ups == 0 && base_parts.first() == Some(&Component::RootDir) {
+        return target.display().to_string();
+    }
+    let mut parts: Vec<std::ffi::OsString> = vec![std::ffi::OsString::from(".."); ups];
+    parts.extend(
+        target_parts[shared..]
+            .iter()
+            .map(|part| part.as_os_str().to_os_string()),
+    );
+    if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        PathBuf::from_iter(parts).display().to_string()
+    }
+}
+
 impl Settings {
     pub fn load(file: PathBuf) -> Result<Self> {
         let text = if file.is_file() {
@@ -107,10 +154,30 @@ impl Settings {
                 });
             }
         }
+        let root = file.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let repo = {
+            let configured = get("ORC_REPOSITORY");
+            if configured.trim().is_empty() {
+                configured
+            } else {
+                let path = PathBuf::from(&configured);
+                let base = if path.is_absolute() {
+                    PathBuf::from("/")
+                } else {
+                    root.clone()
+                };
+                let resolved = crate::deploy::resolve_checkout(&base.join(&configured));
+                if resolved == base.join(&configured) {
+                    configured
+                } else {
+                    relative_from(&base, &resolved)
+                }
+            }
+        };
         Ok(Self {
-            root: file.parent().unwrap_or(Path::new(".")).to_path_buf(),
+            root,
             file,
-            repo: get("ORC_REPOSITORY"),
+            repo,
             cache: get("ORC_CACHE"),
             output: get("ORC_OUTPUT"),
             dotnet: get("ORC_DOTNET"),
@@ -289,6 +356,43 @@ mod tests {
         assert_eq!(settings.cache, "cache folder");
         assert!(Settings::from_text(PathBuf::from(".env"), "ORC_SITE_DOCS=docs:bad").is_err());
         assert!(Settings::from_text(PathBuf::from(".env"), "not an env").is_err());
+    }
+
+    #[test]
+    fn mislocated_checkout_setting_resolves_to_the_real_clone() {
+        let fixture = crate::PreviewOutput::create(None).unwrap();
+        let preview = fixture.path.join("preview");
+        let clone = fixture.path.join("orc");
+        fs::create_dir_all(preview.join(".github").join("config")).unwrap();
+        fs::create_dir_all(clone.join(".github").join("config")).unwrap();
+        fs::write(clone.join("GenerateConfig.fsx"), "").unwrap();
+
+        // The checked-in default names a nested clone; a sibling clone is used
+        // instead, and the settings value keeps the relative style it was written in.
+        let file = preview.join(".env");
+        fs::write(
+            &file,
+            "ORC_REPOSITORY=../orc/orc\nORC_SITE_DOCS=docs:4222\n",
+        )
+        .unwrap();
+        let settings = Settings::load(file.clone()).unwrap();
+        assert_eq!(settings.repo, "../orc");
+        assert_eq!(
+            normalized(&settings.path(&settings.repo)),
+            normalized(&clone)
+        );
+
+        // An explicit complete path is never rewritten.
+        fs::write(&file, "ORC_REPOSITORY=../orc\nORC_SITE_DOCS=docs:4222\n").unwrap();
+        assert_eq!(Settings::load(file.clone()).unwrap().repo, "../orc");
+
+        // Nothing complete anywhere: the requested path survives for the error text.
+        fs::write(
+            &file,
+            "ORC_REPOSITORY=../missing/orc\nORC_SITE_DOCS=docs:4222\n",
+        )
+        .unwrap();
+        assert_eq!(Settings::load(file).unwrap().repo, "../missing/orc");
     }
 
     #[test]

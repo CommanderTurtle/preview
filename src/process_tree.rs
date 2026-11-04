@@ -1,5 +1,5 @@
 //! Own only our children. Windows jobs include descendants even after the shell exits.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::process::{Child, Command};
 
 pub fn quiet(command: &mut Command) -> &mut Command {

@@ -96,6 +96,15 @@ console.log("smoke server ready",process.pid);
         .local_addr()
         .unwrap()
         .port();
+    // Windows ships powershell.exe; other platforms use the same portable default
+    // the settings file documents. Override for a machine with a different install.
+    let powershell = std::env::var("ORC_TEST_POWERSHELL").unwrap_or_else(|_| {
+        if cfg!(windows) {
+            "powershell.exe".to_owned()
+        } else {
+            "pwsh".to_owned()
+        }
+    });
     let mut command = Command::new(env!("CARGO_BIN_EXE_orc-preview"));
     command
         .arg("--managed")
@@ -103,12 +112,7 @@ console.log("smoke server ready",process.pid);
         .arg(&source)
         .arg("--runtime-dir")
         .arg(&runtime)
-        .args([
-            "--ports",
-            &port.to_string(),
-            "--powershell",
-            "powershell.exe",
-        ])
+        .args(["--ports", &port.to_string(), "--powershell", &powershell])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

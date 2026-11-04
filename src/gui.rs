@@ -79,7 +79,8 @@ impl Worker {
         let output_path =
             (!settings.output.trim().is_empty()).then(|| settings.path(&settings.output));
         let output = PreviewOutput::create(output_path.as_deref())?;
-        let mut command = Command::new(std::env::current_exe()?);
+        let executable = self_image()?;
+        let mut command = Command::new(&executable);
         command
             .args(settings.arguments(&output.path))
             .current_dir(&settings.root)
@@ -88,7 +89,12 @@ impl Worker {
             .stderr(Stdio::piped());
         process_tree::quiet(&mut command);
         process_tree::group(&mut command);
-        let mut child = command.spawn().context("launch preview coordinator")?;
+        let mut child = command.spawn().with_context(|| {
+            format!(
+                "failed to launch the preview coordinator from {}",
+                executable.display()
+            )
+        })?;
         let tree = match ProcessTree::attach(&child) {
             Ok(tree) => tree,
             Err(error) => {
@@ -195,7 +201,7 @@ struct Dashboard {
 
 impl Dashboard {
     fn new(settings: Settings) -> Self {
-        Self {
+        let mut app = Self {
             persistent_cache: !settings.cache.is_empty(),
             persistent_output: !settings.output.is_empty(),
             settings,
@@ -215,7 +221,13 @@ impl Dashboard {
             last_probe: Instant::now(),
             probes: None,
             light: false,
+        };
+        // Offer every deploy definition found in the checkout on launch. Only the
+        // configured selections are checked, so nothing starts by itself.
+        if let Err(error) = app.discover() {
+            app.error = format!("{error:#}");
         }
+        app
     }
     fn log(&mut self, site: String, text: String) {
         if self.logs.len() == 4000 {
@@ -420,6 +432,13 @@ impl Dashboard {
                 });
             }
         }
+        // Keep one order for the dashboard, the CLI and the saved file, matching
+        // the sorted SourceFolder order Preview documents for ports.
+        self.settings.sites.sort_by(|left, right| {
+            left.source
+                .to_ascii_lowercase()
+                .cmp(&right.source.to_ascii_lowercase())
+        });
         Ok(())
     }
 
@@ -508,7 +527,11 @@ impl Dashboard {
             ui.weak("Frameworks run in the background");
         });
         ui.add_space(8.0);
-        egui::ScrollArea::vertical().max_height(290.0).show(ui, |ui| {
+        // Size the list to its rows instead of a fixed 290 px cap, while leaving
+        // the log panel a usable strip below it.
+        let wanted = (self.settings.sites.len() + 1) as f32 * 52.0 + 12.0;
+        let height = wanted.min((ui.available_height() - 120.0).clamp(180.0, 640.0));
+        egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
             egui::Grid::new("site_grid").num_columns(6).striped(true).spacing([20.0, 12.0]).min_row_height(30.0).show(ui, |ui| {
                 ui.strong("Use"); ui.strong("Source / framework"); ui.strong("Port"); ui.strong("Status"); ui.strong("Server"); ui.strong("Preview"); ui.end_row();
                 let mut action = None;
@@ -719,6 +742,20 @@ impl Drop for Dashboard {
     }
 }
 
+/// The dashboard relaunches this executable as its hidden coordinator. Replacing
+/// a running binary on Linux leaves `current_exe` pointing at a deleted path, so
+/// re-exec through /proc/self/exe and keep the image that is already in memory.
+fn self_image() -> Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let image = Path::new("/proc/self/exe");
+        if image.is_file() {
+            return Ok(image.to_path_buf());
+        }
+    }
+    std::env::current_exe().context("locate the running Preview executable")
+}
+
 fn path_field(ui: &mut egui::Ui, value: &mut String) {
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width() - 36.0));
@@ -780,7 +817,11 @@ pub fn run(args: Args) -> Result<()> {
                 style.spacing.button_padding = egui::vec2(10.0, 6.0);
             });
             let mut app = Dashboard::new(settings);
-            app.error = initial_error;
+            app.error = [initial_error.as_str(), app.error.as_str()]
+                .into_iter()
+                .filter(|message| !message.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
             Ok(Box::new(app))
         }),
     )
