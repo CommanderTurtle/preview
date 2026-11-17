@@ -63,10 +63,16 @@ struct Worker {
     stdin: ChildStdin,
     tree: Option<ProcessTree>,
     messages: mpsc::Receiver<String>,
+    /// Dropping this, or sending on it, asks the port probe thread to leave.
+    stop_probe: mpsc::Sender<()>,
     _output: PreviewOutput,
 }
 impl Worker {
-    fn launch(settings: &Settings) -> Result<Self> {
+    fn launch(
+        settings: &Settings,
+        ctx: &egui::Context,
+        probe_results: mpsc::Sender<Vec<(String, bool)>>,
+    ) -> Result<Self> {
         settings.validate()?;
         for site in settings.sites.iter().filter(|s| s.enabled) {
             std::net::TcpListener::bind(("127.0.0.1", site.port)).with_context(|| {
@@ -118,8 +124,14 @@ impl Worker {
         .flatten()
         {
             let tx = tx.clone();
+            let ctx = ctx.clone();
             std::thread::spawn(move || {
+                let wake = ctx.clone();
                 managed::lines(pipe, |line| {
+                    // Ask for the frame before queueing it: this dashboard is reactive,
+                    // so a repaint request is the only thing that ends the UI thread's
+                    // sleep, and a full queue must not delay that request.
+                    wake.request_repaint();
                     // Never let verbose logs block shutdown or grow memory without bound.
                     let important = line
                         .strip_prefix(managed::PREFIX)
@@ -130,7 +142,47 @@ impl Worker {
                     } else {
                         let _ = tx.try_send(line);
                     }
-                })
+                });
+                // A closed pipe means the coordinator is gone; the dashboard has to
+                // re-check the child instead of waiting for the next click.
+                ctx.request_repaint();
+            });
+        }
+        // One long-lived probe thread, one second apart, replacing the timer that used
+        // to wake the UI thread to spawn a probe: it reports port reachability and then
+        // sleeps, so the UI thread wakes only for real data.
+        let (stop_probe, stop_requested) = mpsc::channel();
+        let ports: Vec<_> = settings
+            .sites
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| (s.source.clone(), s.port))
+            .collect();
+        {
+            let ctx = ctx.clone();
+            std::thread::spawn(move || loop {
+                match stop_requested.recv_timeout(Duration::from_secs(1)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+                let results: Vec<_> = ports
+                    .iter()
+                    .map(|(source, port)| {
+                        let address = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+                        (
+                            source.clone(),
+                            std::net::TcpStream::connect_timeout(
+                                &address,
+                                Duration::from_millis(80),
+                            )
+                            .is_ok(),
+                        )
+                    })
+                    .collect();
+                if probe_results.send(results).is_err() {
+                    break; // the dashboard is gone
+                }
+                ctx.request_repaint();
             });
         }
         let stdin = child
@@ -142,6 +194,7 @@ impl Worker {
             stdin,
             tree: Some(tree),
             messages,
+            stop_probe,
             _output: output,
         };
         worker.stdin.write_all(b"run\n")?;
@@ -157,6 +210,9 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        // Stop probing before the process tree goes away, so no probe reports a port
+        // that is closing for a reason the dashboard already knows.
+        let _ = self.stop_probe.send(());
         if let Some(tree) = self.tree.take() {
             tree.terminate();
         }
@@ -192,7 +248,7 @@ struct Dashboard {
     closing: bool,
     stopping: Option<Instant>,
     started: Instant,
-    last_probe: Instant,
+    /// Results from the running session's probe thread; `None` means none is running.
     probes: Option<mpsc::Receiver<Vec<(String, bool)>>>,
     persistent_cache: bool,
     persistent_output: bool,
@@ -218,7 +274,6 @@ impl Dashboard {
             closing: false,
             stopping: None,
             started: Instant::now(),
-            last_probe: Instant::now(),
             probes: None,
             light: false,
         };
@@ -239,14 +294,16 @@ impl Dashboard {
             elapsed: self.started.elapsed().as_secs(),
         });
     }
-    fn start(&mut self) {
+    fn start(&mut self, ctx: &egui::Context) {
         self.error.clear();
         self.states.clear();
         self.ready = false;
         self.started = Instant::now();
-        match Worker::launch(&self.settings) {
+        let (probe_results, probes) = mpsc::channel();
+        match Worker::launch(&self.settings, ctx, probe_results) {
             Ok(worker) => {
                 self.worker = Some(worker);
+                self.probes = Some(probes);
                 for site in self.settings.sites.iter().filter(|s| s.enabled) {
                     self.states.insert(
                         site.source.clone(),
@@ -295,12 +352,18 @@ impl Dashboard {
             }
         }
     }
-    fn pump(&mut self) {
+    fn pump(&mut self, ctx: &egui::Context) {
+        // One frame's worth of coordinator output, then ask for the next frame when the
+        // batch was capped: nothing here may hold the UI thread longer than a paint.
+        const LINES_PER_FRAME: usize = 600;
         let lines: Vec<_> = self
             .worker
             .as_ref()
-            .map(|w| w.messages.try_iter().take(600).collect())
+            .map(|w| w.messages.try_iter().take(LINES_PER_FRAME).collect())
             .unwrap_or_default();
+        if lines.len() == LINES_PER_FRAME {
+            ctx.request_repaint();
+        }
         for line in lines {
             let event = line
                 .strip_prefix(managed::PREFIX)
@@ -333,6 +396,7 @@ impl Dashboard {
                 self.log("Preview".into(), format!("Coordinator finished: {status}"));
                 self.worker = None;
                 self.stopping = None;
+                self.probes = None;
                 for state in self.states.values_mut() {
                     state.online = false;
                     state.state = if failed {
@@ -359,53 +423,26 @@ impl Dashboard {
             );
             self.worker = None;
             self.stopping = None;
+            self.probes = None;
             self.ready = false;
             for state in self.states.values_mut() {
                 state.online = false;
                 state.state = "Stopped".into();
             }
         }
-        if let Some(rx) = &self.probes
-            && let Ok(results) = rx.try_recv()
-        {
-            for (name, online) in results {
-                if let Some(state) = self.states.get_mut(&name) {
-                    state.online = online && matches!(state.state.as_str(), "Starting" | "Running");
-                    if state.online {
-                        state.state = "Running".into();
+        // The probe thread owns the one second cadence; this only drains what it sent.
+        if let Some(rx) = &self.probes {
+            while let Ok(results) = rx.try_recv() {
+                for (name, online) in results {
+                    if let Some(state) = self.states.get_mut(&name) {
+                        state.online =
+                            online && matches!(state.state.as_str(), "Starting" | "Running");
+                        if state.online {
+                            state.state = "Running".into();
+                        }
                     }
                 }
             }
-            self.probes = None;
-        }
-        if self.worker.is_some()
-            && self.probes.is_none()
-            && self.last_probe.elapsed() > Duration::from_secs(1)
-        {
-            self.last_probe = Instant::now();
-            let ports: Vec<_> = self
-                .settings
-                .sites
-                .iter()
-                .filter(|s| s.enabled)
-                .map(|s| (s.source.clone(), s.port))
-                .collect();
-            let (tx, rx) = mpsc::channel();
-            self.probes = Some(rx);
-            std::thread::spawn(move || {
-                let results = ports
-                    .into_iter()
-                    .map(|(name, port)| {
-                        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-                        (
-                            name,
-                            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(80))
-                                .is_ok(),
-                        )
-                    })
-                    .collect();
-                let _ = tx.send(results);
-            });
         }
     }
 
@@ -647,7 +684,7 @@ impl Dashboard {
 
 impl eframe::App for Dashboard {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.pump();
+        self.pump(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && self.worker.is_some() {
             self.closing = true;
             self.stop();
@@ -706,7 +743,7 @@ impl eframe::App for Dashboard {
                             .button(RichText::new("▶  Start selected").strong())
                             .clicked()
                         {
-                            self.start();
+                            self.start(ctx);
                         }
                     });
                 });
@@ -731,7 +768,11 @@ impl eframe::App for Dashboard {
                 ui.add_space(16.0);
                 self.logs_panel(ui);
             });
-        ctx.request_repaint_after(Duration::from_millis(120));
+        // No timer of ours: the coordinator's pipes and the probe thread ask for frames
+        // when they have something, egui repaints for itself while a spinner is shown,
+        // and input repaints the panels. With a session running and nothing happening
+        // the UI thread sleeps inside winit's Wayland poll, which is what keeps
+        // Hyprland's ping answered.
     }
 }
 impl Drop for Dashboard {
@@ -801,7 +842,11 @@ pub fn run(args: Args) -> Result<()> {
         settings.repo = std::path::absolute(repo)?.display().to_string();
     }
     let options = eframe::NativeOptions {
+        // The Wayland application ID is the window class the compositor reports. Left
+        // unset, Hyprland names the window "(unknown)" in its own dialogs and no window
+        // rule can select Preview.
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("orc-preview")
             .with_inner_size([1200.0, 790.0])
             .with_min_inner_size([960.0, 640.0]),
         renderer: eframe::Renderer::Glow,

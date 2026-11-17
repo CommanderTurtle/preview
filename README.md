@@ -93,6 +93,31 @@ on Linux:
 ORC_TEST_RUNTIME=/src/orc/GenerateConfig.fsx cargo test --test managed_smoke -- --ignored --nocapture
 ```
 
+## Hyprland: "Application Not Responding" during a live preview
+
+The dashboard is an ordinary Wayland client, so Hyprland's ANR manager pings it with
+`xdg_wm_base::ping`; three unanswered pings (`misc:anr_missed_pings`) open the
+Terminate/Wait dialog. The answer comes from the toolkit, not from Preview: the window
+is created through winit and smithay-client-toolkit, which bind `xdg_wm_base` v6 and
+send `pong` from their own Wayland thread. A dialog therefore reports a missed pong or
+a starved compositor path, never a stalled render, watcher or framework server: the GUI
+thread only paints, drains tagged log lines and probes ports.
+
+- Click **Wait**. **Terminate** is `SIGKILL`, so the disposable session directory in
+  `/tmp` survives and is removed by the next start instead of at that moment.
+- The dashboard paints on demand. The coordinator's log pipes and the one second port
+  probe request frames, egui animates its own spinners, and input repaints the panels.
+  There is no 8 Hz heartbeat and no timer on the UI thread, which is the thread that has
+  to stay free to answer the ping.
+- Silence the dialog for the session: `misc:enable_anr_dialog = false`, or raise
+  `misc:anr_missed_pings`, in `hyprland.conf`.
+- The window now publishes the application id `orc-preview`, so
+  `windowrulev2 = …, class:^(orc-preview)$` can keep it on a visible workspace, which
+  is where missed pings are reported.
+- `WINIT_UNIX_BACKEND=x11` switches to the XWayland path, where the toolkit answers
+  `_NET_WM_PING`. Only worth it if the dialogs persist; rendering through XWayland on a
+  scaled monitor is the worse trade.
+
 ## Direct CLI preview
 
 Preview runs the canonical renderer from the ORC checkout; there is no copied
