@@ -1,11 +1,29 @@
 use crate::deploy::{Deployment, Framework};
 use crate::themes::ThemeConfigMode;
 use anyhow::{Context, Result, bail};
+use regex::Regex;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
 const GITHUB_PAGES_COMPAT: &str = include_str!("../runtime/github_pages_compat.rb");
+/// Ruby 3.4 stopped loading these gems from the standard library, and every
+/// Jekyll release still resolves liquid 4, which requires bigdecimal at load
+/// time. A preview bundle is isolated by BUNDLE_PATH, so the interpreter's own
+/// copy cannot satisfy that require and the server dies before it prints a URL.
+const REMOVED_DEFAULT_GEMS: [&str; 2] = ["bigdecimal", "csv"];
+
+fn removed_default_gems_declaration(gems: &[&str]) -> String {
+    let mut declaration = String::from(
+        "# Formerly default gems that Ruby 3.4 and newer no longer load on their own.\n",
+    );
+    for gem in gems {
+        declaration.push_str(&format!(
+            "gem \"{gem}\" if Gem::Version.new(RUBY_VERSION) >= Gem::Version.new(\"3.4\")\n"
+        ));
+    }
+    declaration
+}
 
 #[cfg(all(test, windows))]
 mod lifecycle_tests {
@@ -237,7 +255,10 @@ pub fn prepare_launch_script(
             .with_context(|| format!("failed to create {}", parent.display()))?;
         fs::write(
             &github_pages_gemfile,
-            "source \"https://rubygems.org\"\n\ngem \"github-pages\", group: :jekyll_plugins\ngem \"webrick\", \"~> 1.8\"\n",
+            &format!(
+                "source \"https://rubygems.org\"\n\ngem \"github-pages\", group: :jekyll_plugins\ngem \"webrick\", \"~> 1.8\"\n{defaults}\n",
+                defaults = removed_default_gems_declaration(&REMOVED_DEFAULT_GEMS),
+            ),
         )
         .with_context(|| {
             format!(
@@ -252,6 +273,12 @@ pub fn prepare_launch_script(
             )
         })?;
     }
+
+    let jekyll_gemfile = if spec.framework == Framework::Jekyll {
+        jekyll_gemfile_override(&spec.site_root)?
+    } else {
+        None
+    };
 
     let source_config = jekyll_config_path(&spec.site_root);
     let launch_source_config = if spec.theme_config_mode == Some(ThemeConfigMode::RemoteTheme) {
@@ -273,6 +300,7 @@ pub fn prepare_launch_script(
         &github_pages_gemfile,
         &github_pages_compat,
         launch_source_config.as_deref(),
+        jekyll_gemfile.as_deref(),
     )?;
     let script_path = launch_root.join(format!("{state_key}.ps1"));
     fs::write(&script_path, script)
@@ -288,6 +316,7 @@ fn build_script(
     github_pages_gemfile: &Path,
     github_pages_compat: &Path,
     source_config: Option<&Path>,
+    jekyll_gemfile: Option<&Path>,
 ) -> Result<String> {
     let site = ps_quote(&spec.deployment.source_folder);
     let title = ps_quote(&format!(
@@ -417,7 +446,7 @@ fn build_script(
         }
         Framework::Jekyll => {
             let config_argument = combined_jekyll_config(source_config, &preview_config);
-            lines.extend([
+            let mut arm = vec![
                 "    Get-Command bundle -ErrorAction Stop | Out-Null".to_owned(),
                 format!("    $env:BUNDLE_PATH = '{jekyll_bundle_path}'"),
                 format!("    $bundleLockPath = '{jekyll_bundle_lock}'"),
@@ -443,7 +472,17 @@ fn build_script(
                     spec.livereload_port
                 ),
                 "    if ($LASTEXITCODE -ne 0) { throw 'Jekyll server exited with an error.' }".to_owned(),
-            ]);
+            ];
+            if let Some(jekyll_gemfile) = jekyll_gemfile {
+                arm.insert(
+                    1,
+                    format!(
+                        "    $env:BUNDLE_GEMFILE = '{}'",
+                        ps_quote_path(jekyll_gemfile)
+                    ),
+                );
+            }
+            lines.extend(arm);
         }
         Framework::Vite => {
             let bun_cache = ps_quote_path(&cache_root.join("bun"));
@@ -516,12 +555,207 @@ fn build_script(
     Ok(lines.join("\r\n"))
 }
 
+#[cfg(test)]
+mod ruby_compat_tests {
+    use super::*;
+    use crate::PreviewOutput;
+
+    fn staged_site(fixture: &PreviewOutput, name: &str) -> PathBuf {
+        let site = fixture.path.join(name);
+        fs::create_dir_all(&site).unwrap();
+        site
+    }
+
+    #[test]
+    fn a_site_without_the_removed_gems_gains_a_preview_gemfile() {
+        let fixture = PreviewOutput::create(None).unwrap();
+        let site = staged_site(&fixture, "it's a blog");
+        fs::write(
+            site.join("Gemfile"),
+            "source \"https://rubygems.org\"\ngem \"jekyll\", \"~> 4.3\"\n",
+        )
+        .unwrap();
+
+        let wrapper = jekyll_gemfile_override(&site).unwrap().unwrap();
+        let text = fs::read_to_string(&wrapper).unwrap();
+
+        assert!(
+            text.contains("it\\'s a blog"),
+            "the site Gemfile path must survive Ruby quoting: {text}"
+        );
+        for gem in REMOVED_DEFAULT_GEMS {
+            assert!(
+                text.contains(&format!(
+                    "gem \"{gem}\" if Gem::Version.new(RUBY_VERSION) >= Gem::Version.new(\"3.4\")"
+                )),
+                "{gem} must be requested only by interpreters that dropped it: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gemfile_mentioning_a_gem_is_not_treated_as_declaring_it() {
+        let fixture = PreviewOutput::create(None).unwrap();
+        let site = staged_site(&fixture, "notes");
+        fs::write(
+            site.join("Gemfile"),
+            "# bigdecimal is not needed here\ngem \"csv-reader\"\ngem \"jekyll\"\n",
+        )
+        .unwrap();
+
+        let text = fs::read_to_string(jekyll_gemfile_override(&site).unwrap().unwrap()).unwrap();
+        for gem in REMOVED_DEFAULT_GEMS {
+            assert!(
+                text.contains(&format!("gem \"{gem}\" if Gem::Version")),
+                "{gem} must still be installed: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_committed_gemfile_lock_is_seeded_into_the_wrapper_lock() {
+        let fixture = PreviewOutput::create(None).unwrap();
+        let site = staged_site(&fixture, "pinned");
+        fs::write(site.join("Gemfile"), "gem \"jekyll\", \"4.3.1\"\n").unwrap();
+        fs::write(
+            site.join("Gemfile.lock"),
+            "GEM\n  specs:\n\nPLATFORMS\n\nDEPENDENCIES\n",
+        )
+        .unwrap();
+
+        jekyll_gemfile_override(&site).unwrap().unwrap();
+        assert_eq!(
+            fs::read_to_string(site.join("Gemfile.preview.lock")).unwrap(),
+            "GEM\n  specs:\n\nPLATFORMS\n\nDEPENDENCIES\n"
+        );
+    }
+
+    #[test]
+    fn a_site_that_declares_the_gems_keeps_its_own_gemfile_and_wrapper_free() {
+        let fixture = PreviewOutput::create(None).unwrap();
+        let site = staged_site(&fixture, "ready");
+        fs::write(
+            site.join("Gemfile"),
+            "gem \"jekyll\"\ngem \"bigdecimal\"\ngem \"csv\"\n",
+        )
+        .unwrap();
+        fs::write(site.join("Gemfile.preview"), "stale").unwrap();
+        fs::write(site.join("Gemfile.preview.lock"), "stale").unwrap();
+
+        assert!(jekyll_gemfile_override(&site).unwrap().is_none());
+        assert!(!site.join("Gemfile.preview").exists());
+        assert!(!site.join("Gemfile.preview.lock").exists());
+    }
+
+    #[test]
+    fn a_site_missing_one_gem_is_asked_for_only_that_one() {
+        let fixture = PreviewOutput::create(None).unwrap();
+        let site = staged_site(&fixture, "half-ready");
+        fs::write(site.join("Gemfile"), "gem \"jekyll\"\ngem \"bigdecimal\"\n").unwrap();
+
+        let text = fs::read_to_string(jekyll_gemfile_override(&site).unwrap().unwrap()).unwrap();
+        assert!(
+            !text.contains("gem \"bigdecimal\""),
+            "duplicate declaration: {text}"
+        );
+        assert!(text.contains("gem \"csv\" if Gem::Version"));
+    }
+
+    #[test]
+    fn a_source_without_a_gemfile_is_left_to_the_framework_default() {
+        let fixture = PreviewOutput::create(None).unwrap();
+        let site = staged_site(&fixture, "no-gemfile");
+        assert!(jekyll_gemfile_override(&site).unwrap().is_none());
+    }
+}
+
 fn combined_jekyll_config(source_config: Option<&Path>, preview_config: &str) -> String {
     if let Some(source_config) = source_config {
         format!("{},{}", external_path(source_config), preview_config)
     } else {
         preview_config.to_owned()
     }
+}
+
+/// A Jekyll site owns its Gemfile, so an interpreter that dropped default gems
+/// gets a preview-only layer instead of an edit to the checkout: bundler is
+/// pointed at a wrapper that evaluates the site's own dependency graph and adds
+/// only the gems the site has not already declared. It is staged beside the
+/// mirrored Gemfile so relative `path:` gems and `gemspec` keep resolving the way
+/// they do when the site runs bundler itself. A site that declares every gem needs
+/// no wrapper, and one left behind by an earlier session is removed together with
+/// the lock file bundler wrote next to it.
+fn jekyll_gemfile_override(site_root: &Path) -> Result<Option<PathBuf>> {
+    let site_gemfile = site_root.join("Gemfile");
+    let wrapper = site_root.join("Gemfile.preview");
+    let text = match fs::read_to_string(&site_gemfile) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to read Jekyll Gemfile {}", site_gemfile.display()))?,
+    };
+    let missing: Vec<&str> = REMOVED_DEFAULT_GEMS
+        .into_iter()
+        .filter(|gem| !declares_gem(&text, gem))
+        .collect();
+    if missing.is_empty() {
+        for stale in [
+            wrapper.as_path(),
+            site_root.join("Gemfile.preview.lock").as_path(),
+        ] {
+            match fs::remove_file(stale) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => Err(error)
+                    .with_context(|| format!("failed to remove stale {}", stale.display()))?,
+            }
+        }
+        return Ok(None);
+    }
+
+    fs::write(
+        &wrapper,
+        format!(
+            "source \"https://rubygems.org\"\n\neval_gemfile '{}'\n\n{}\n",
+            rb_quote(&external_path(&site_gemfile)),
+            removed_default_gems_declaration(&missing),
+        ),
+    )
+    .with_context(|| {
+        format!(
+            "failed to write preview Jekyll Gemfile {}",
+            wrapper.display()
+        )
+    })?;
+
+    // Bundler resolves the wrapper against its own lock file, so a site that
+    // commits one would preview at freshly resolved versions instead of at the
+    // versions it deploys. Seeding keeps every existing pin and only resolves
+    // the gems this layer adds; a later Gemfile edit still invalidates the seed,
+    // because bundler compares the evaluated dependency list rather than files.
+    let site_lock = site_root.join("Gemfile.lock");
+    let wrapper_lock = site_root.join("Gemfile.preview.lock");
+    if site_lock.is_file() && !wrapper_lock.is_file() {
+        fs::copy(&site_lock, &wrapper_lock).with_context(|| {
+            format!(
+                "failed to seed {} from {}",
+                wrapper_lock.display(),
+                site_lock.display()
+            )
+        })?;
+    }
+    Ok(Some(wrapper))
+}
+
+/// Only a declaration counts: a comment about bigdecimal, or an unrelated gem
+/// such as csv-reader, must not talk preview out of installing what the
+/// interpreter dropped.
+fn declares_gem(text: &str, gem: &str) -> bool {
+    Regex::new(&format!(
+        r#"(?m)^\s*(?:gem|add_dependency)\s+['"]{gem}['"]\s*(?:,|$)"#
+    ))
+    .expect("gem declaration pattern is valid")
+    .is_match(text)
 }
 
 fn jekyll_config_path(site_root: &Path) -> Option<PathBuf> {
@@ -568,6 +802,10 @@ fn write_remote_theme_free_config(source: &Path, destination: &Path) -> Result<(
 
 fn ps_quote_path(path: &Path) -> String {
     ps_quote(&external_path(path))
+}
+
+fn rb_quote(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
 }
 
 fn ps_quote(value: &str) -> String {
